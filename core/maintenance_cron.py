@@ -273,11 +273,121 @@ def regenerate_taxonomy_snapshot(
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _open_bundle_repo(bundle_root: str):
+    """Abre el repo del vault. Si no existe, lo inicializa.
+
+    `Repo(path)` no busca en directorios padre. Un vault Obsidian plano, o
+    `fixtures/sample_vault` adentro del repo del proyecto, no tiene `.git`
+    propio y `Repo(bundle_root)` lanza InvalidGitRepositoryError. `_git_commit`
+    ya inicializa en ese caso; esta funcion es la misma red de seguridad para
+    el revert, que solo corre si la validacion posterior fallo.
+    """
+    from git import Repo
+    from git.exc import InvalidGitRepositoryError, NoSuchPathError
+
+    try:
+        return Repo(bundle_root)
+    except (InvalidGitRepositoryError, NoSuchPathError):
+        return Repo.init(bundle_root)
+
+
+def _concept_file_path(bundle_root: str, concept_id: str) -> Path:
+    return Path(bundle_root) / f"{concept_id}.md"
+
+
+def _snapshot_concept_files(bundle_root: str, concept_ids: list[str]) -> dict[str, bytes | None]:
+    snapshots: dict[str, bytes | None] = {}
+    for concept_id in concept_ids:
+        path = _concept_file_path(bundle_root, concept_id)
+        snapshots[concept_id] = path.read_bytes() if path.exists() else None
+    return snapshots
+
+
+def _restore_concept_files(bundle_root: str, snapshots: dict[str, bytes | None]) -> None:
+    """Vuelve atras solo los concepts de este plan.
+
+    No toca el resto del working tree: un cambio previo sin commitear en
+    otro archivo queda como estaba.
+    """
+    for concept_id, payload in snapshots.items():
+        path = _concept_file_path(bundle_root, concept_id)
+        try:
+            if payload is None:
+                if path.exists():
+                    path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+        except Exception:
+            logger.exception("No se pudo restaurar %s tras un fallo de escritura", path)
+
+
+def _revert_in_progress(repo) -> bool:
+    return (Path(repo.git_dir) / "REVERT_HEAD").exists()
+
+
+def _abort_partial_revert(repo) -> None:
+    if not _revert_in_progress(repo):
+        return
+    try:
+        repo.git.revert("--abort")
+    except Exception:
+        logger.exception(
+            "git revert --abort fallo en %s; el repo puede seguir a mitad de un revert",
+            repo.working_tree_dir,
+        )
+
+
+def _revert_invalid_rewrite(bundle_root: str) -> None:
+    """Revierte el commit del rewrite invalido.
+
+    No revierte el commit inicial: en un vault recien inicializado ese
+    commit contiene el arbol entero y `git revert` lo borraria. Si el
+    revert falla a medias, se aborta para no dejar REVERT_HEAD sin diagnostico.
+    """
+    from git.exc import GitCommandError
+
+    repo = _open_bundle_repo(bundle_root)
+    if not repo.head.is_valid() or not repo.head.commit.parents:
+        raise RuntimeError(
+            "No se puede revertir el rewrite sin un commit padre: "
+            "revertir el commit inicial borraria el vault."
+        )
+    try:
+        repo.git.revert("--no-edit", "HEAD")
+    except GitCommandError as exc:
+        git_error = (exc.stderr or str(exc)).strip()
+        logger.exception("git revert fallo en %s (status=%s): %s", bundle_root, exc.status, git_error)
+        if _revert_in_progress(repo):
+            _abort_partial_revert(repo)
+            if _revert_in_progress(repo):
+                detail = "el revert en curso no se pudo abortar"
+            else:
+                detail = "el revert en curso fue abortado"
+        else:
+            detail = "no quedo un revert en curso"
+        raise RuntimeError(f"git revert --no-edit HEAD fallo; {detail}: {git_error}") from exc
+
+
 def _apply_tag_rewrite(
     bundle_root: str,
     plan: TagMergePlan,
     snapshot_path: str = _DEFAULT_TAXONOMY_SNAPSHOT,
 ) -> ValidationResult:
+    """Aplica un plan aprobado.
+
+    ``ValidationResult`` describe el bundle, no el plan: ``passed=True``
+    con status ``failed`` significa que no se escribieron concepts y el
+    vault sigue valido. El resultado del merge esta en ``plan.status``.
+
+    Salidas sin escribir concepts:
+
+    - Sin candidatos accionables (similarity <= 0, o el plan no trae tags).
+      Status ``failed``, sin snapshot ni commit. No hay nada que aplicar.
+    - Hay tags para reescribir pero ningun concept del vault los tiene.
+      El estado pedido ya esta en disco: status ``applied``, sin snapshot
+      ni commit.
+    """
     from tools.okf_adapter import _git_commit, _write_concept_file, invalidate_bundle_cache
 
     bundle = parse_bundle(bundle_root)
@@ -289,43 +399,95 @@ def _apply_tag_rewrite(
             tag_rewrite_map[tag] = candidate.proposed_canonical
 
     if not tag_rewrite_map:
+        # Nada accionable: no es un apply exitoso. El bundle no se toco.
         plan.status = "failed"
         plan.failure_reason = "El plan no tiene candidatos accionables para reescribir."
         _persist_plan(bundle_root, plan)
         return ValidationResult(passed=True, issues=[])
 
-    touched_concept_ids = []
+    pending_writes: list[tuple[str, OKFConcept]] = []
     for concept_id, concept in bundle.items():
         if not any(tag in tag_rewrite_map for tag in concept.tags):
             continue
         new_tags = sorted({tag_rewrite_map.get(tag, tag) for tag in concept.tags})
-        updated = concept.model_copy(update={"tags": new_tags})
-        bundle[concept_id] = updated
-        _write_concept_file(bundle_root, updated)
-        touched_concept_ids.append(concept_id)
+        pending_writes.append((concept_id, concept.model_copy(update={"tags": new_tags})))
 
-    if not touched_concept_ids:
+    if not pending_writes:
+        # El rewrite ya no matchea ningun archivo: no hay diff que commitear.
         plan.status = "applied"
+        plan.failure_reason = None
         _persist_plan(bundle_root, plan)
         return ValidationResult(passed=True, issues=[])
+
+    # Sin `.git` propio no hay commit padre. `_git_commit` inicializa el repo
+    # con el arbol actual (antes de reescribir) para que un fallo de
+    # validacion pueda revertir solo el rewrite.
+    if not (Path(bundle_root) / ".git").exists():
+        _git_commit(bundle_root, "maintenance: baseline before tag rewrite")
+
+    snapshots = _snapshot_concept_files(
+        bundle_root, [concept_id for concept_id, _updated in pending_writes]
+    )
+    touched_concept_ids = []
+    for concept_id, updated in pending_writes:
+        bundle[concept_id] = updated
+        try:
+            _write_concept_file(bundle_root, updated)
+        except Exception as exc:
+            # A mitad de camino el working tree no puede quedar con solo
+            # algunos concepts reescritos, ni pisar cambios previos de esos
+            # mismos archivos. El resto del repo no se toca.
+            logger.exception(
+                "apply_tag_rewrite fallo al escribir %s; se restauran los concepts del plan",
+                concept_id,
+            )
+            _restore_concept_files(bundle_root, snapshots)
+            invalidate_bundle_cache()
+            raise OSError(
+                f"No se pudo escribir '{concept_id}': {exc}. Se restauraron los archivos de este plan."
+            ) from exc
+        touched_concept_ids.append(concept_id)
 
     engine = build_default_engine(known_tags=_known_tags(bundle))
     result = engine.validate_bundle(bundle)
 
     commit_message = f"agent: apply_tag_rewrite on {len(touched_concept_ids)} concepts"
-    from git import Repo
-
-    repo = Repo(bundle_root)
 
     if not result.passed:
         logger.error(
             "apply_tag_rewrite dejo el bundle invalido, revirtiendo commit: %s", result.issues
         )
-        _git_commit(bundle_root, commit_message)
-        repo.git.revert("--no-edit", "HEAD")
+        issue_count = len(result.issues)
+        try:
+            _git_commit(bundle_root, commit_message)
+        except Exception as exc:
+            logger.exception(
+                "apply_tag_rewrite no pudo commitear el rewrite invalido del plan %s",
+                plan.plan_id,
+            )
+            plan.status = "failed"
+            plan.failure_reason = (
+                f"Validacion post-rewrite fallo con {issue_count} issue(s); "
+                f"no se pudo commitear el rewrite para revertirlo: {type(exc).__name__}: {exc}"
+            )
+            invalidate_bundle_cache()
+            _persist_plan(bundle_root, plan)
+            return result
+        try:
+            _revert_invalid_rewrite(bundle_root)
+        except Exception as exc:
+            logger.exception("apply_tag_rewrite no pudo revertir el plan %s", plan.plan_id)
+            plan.status = "failed"
+            plan.failure_reason = (
+                f"Validacion post-rewrite fallo con {issue_count} issue(s); "
+                f"revert incompleto: {type(exc).__name__}: {exc}"
+            )
+            invalidate_bundle_cache()
+            _persist_plan(bundle_root, plan)
+            return result
         plan.status = "failed"
         plan.failure_reason = (
-            f"Validacion post-rewrite fallo con {len(result.issues)} issue(s); commit revertido."
+            f"Validacion post-rewrite fallo con {issue_count} issue(s); commit revertido."
         )
     else:
         # Solo tras validate_bundle OK: regenera el snapshot del skill y
@@ -350,9 +512,10 @@ def apply_approved_plans(
     For each: applies the rewrite (deterministic code, same as
     apply_tag_rewrite from the base prompt), re-validates the bundle,
     commits to git, sets status -> 'applied' on success or 'failed' with a
-    reason on failure (kept, not deleted). Plans still 'pending' are left
-    untouched — this function never applies anything a human hasn't
-    explicitly approved.
+    reason on failure (kept, not deleted). An unexpected exception on one
+    plan is recorded as status 'failed' and does not abort the remaining
+    plans. Plans still 'pending' are left untouched — this function never
+    applies anything a human hasn't explicitly approved.
     Returns the list of plans it acted on, for the report.
     """
     bundle_root = bundle_root or get_vault_root()
@@ -361,7 +524,15 @@ def apply_approved_plans(
     for plan in _load_all_plans(bundle_root):
         if plan.status != "approved":
             continue
-        _apply_tag_rewrite(bundle_root, plan, snapshot_path=snapshot_path)
+        try:
+            _apply_tag_rewrite(bundle_root, plan, snapshot_path=snapshot_path)
+        except Exception as exc:
+            # Un plan roto no puede abortar el resto ni dejar el estado en
+            # "approved": si no, el cron nocturno reintenta los mismos archivos.
+            logger.exception("apply_approved_plans fallo aplicando el plan %s", plan.plan_id)
+            plan.status = "failed"
+            plan.failure_reason = f"{type(exc).__name__}: {exc}"
+            _persist_plan(bundle_root, plan)
         acted_on.append(_load_plan(bundle_root, plan.plan_id))
 
     return acted_on
@@ -379,6 +550,7 @@ def run_nightly_maintenance(bundle_root: str | None = None) -> None:
       2. run_tag_canonicalization() — only on the scheduled weekly day
       3. apply_approved_plans() — every night (cheap no-op if nothing approved)
     Then calls write_maintenance_report() ONCE with the combined results.
+    A plan that fails is marked failed and logged; it does not skip the report.
     """
     bundle_root = bundle_root or get_vault_root()
 
@@ -388,7 +560,20 @@ def run_nightly_maintenance(bundle_root: str | None = None) -> None:
     if datetime.now(timezone.utc).weekday() == _CANONICALIZATION_WEEKDAY:
         new_candidates = run_tag_canonicalization(bundle_root)
 
-    applied_plans = apply_approved_plans(bundle_root)
+    try:
+        applied_plans = apply_approved_plans(bundle_root)
+    except Exception as exc:
+        logger.exception("apply_approved_plans interrumpio el mantenimiento nocturno: %s", exc)
+        applied_plans = []
+
+    for plan in applied_plans:
+        if plan.status == "failed":
+            logger.error(
+                "Mantenimiento nocturno: el plan %s quedo failed: %s",
+                plan.plan_id,
+                plan.failure_reason,
+            )
+
     pending_count = _count_pending_plans(bundle_root)
 
     write_maintenance_report(
