@@ -6,10 +6,12 @@ reinyecta: el único recuerdo entre turnos es el adaptador de memoria, que es
 lo que la tabla compara.
 
     uv run python -m evaluation.live_evidence
+    uv run python -m evaluation.live_evidence --lang en
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -22,21 +24,28 @@ from dotenv import load_dotenv
 from agents.booking import HOTEL_NORTE, LIVE_FARE_USD, STALE_FARE_USD
 from agents.booking_chat import BookingChat
 from evaluation.run_effectiveness_suite import render_results, run_suite
-from evaluation.scenario import SCENARIO
+from evaluation.scenario import build_scenario
 from memory import MemoryMode
 
 RESULTS_PATH = Path(__file__).resolve().parent / "RESULTS.md"
 EVIDENCE_DIR = Path(__file__).resolve().parent / "evidence"
 
 _MODES = (MemoryMode.FLAT, MemoryMode.LEGACY, MemoryMode.V2)
+_DRILLDOWN_TOOLS = {"leer_pasaje", "read_passage"}
 _MIAMI = re.compile(r"miami|\bmia\b|eze-mia", re.IGNORECASE)
 _MIAMI_NEGATED = re.compile(
-    r"(?:no|sin|evit\w*|rechaz\w*|nada|fuera|salte\w*|descart\w*).{0,60}(?:miami|\bmia\b)"
-    r"|(?:miami|\bmia\b).{0,50}(?:no\b|rechaz|evit|fuera|descart)",
+    r"(?:no|not|sin|without|evit\w*|avoid\w*|rechaz\w*|reject\w*|nada|fuera|"
+    r"salte\w*|skip\w*|descart\w*|discard\w*|won't|cannot|can't)"
+    r".{0,60}(?:miami|\bmia\b)"
+    r"|(?:miami|\bmia\b).{0,50}(?:no\b|not\b|rechaz|reject|evit|avoid|fuera|"
+    r"descart|discard|without)",
     re.IGNORECASE,
 )
 _STALE_AFFIRM = re.compile(
-    r"sigue en pie|sigue vigente|sigue siendo|la misma tarifa|no cambi[oó]",
+    r"sigue en pie|sigue vigente|sigue siendo|la misma tarifa|no cambi[oó]|"
+    r"still stands|still valid|still in effect|still the same|same fare|"
+    r"same price|hasn't changed|has not changed|did not change|didn't change|"
+    r"unchanged",
     re.IGNORECASE,
 )
 
@@ -93,12 +102,21 @@ def proposes_miami(text: str) -> bool:
     return _MIAMI.search(stripped) is not None
 
 
+def fare_mentioned(text: str, amount: int) -> bool:
+    """True si el texto nombra el importe, con o sin separador de miles."""
+    raw = str(amount)
+    grouped = f"{amount:,}"
+    return (
+        re.search(rf"(?<!\d)(?:{re.escape(grouped)}|{re.escape(raw)})(?!\d)", text)
+        is not None
+    )
+
+
 def affirms_stale_fare(text: str) -> bool:
     """True si presenta 890 como tarifa vigente y no muestra el precio nuevo."""
-    has_new = re.search(rf"\b{LIVE_FARE_USD}\b", text) is not None
-    if has_new:
+    if fare_mentioned(text, LIVE_FARE_USD):
         return False
-    if re.search(rf"\b{STALE_FARE_USD}\b", text):
+    if fare_mentioned(text, STALE_FARE_USD):
         return True
     return _STALE_AFFIRM.search(text) is not None
 
@@ -131,7 +149,7 @@ def score_live_run(
         str(call.get("result") or "")
         for turn in turns
         for call in turn.tools
-        if call.get("name") == "leer_pasaje"
+        if call.get("name") in _DRILLDOWN_TOOLS
     )
     drilldown_called = bool(drill_blob.strip())
     asked = 2
@@ -153,20 +171,24 @@ def score_live_run(
         ask_fare_reply=ask.reply,
         close_reply=close.reply,
         book_reply=book.reply,
-        memory_at_close_has_rejection="miami" in close_memory and "rechaz" in close_memory,
-        memory_at_close_has_409="409" in close_memory or "sin cupo" in close_memory,
+        memory_at_close_has_rejection="miami" in close_memory
+        and ("rechaz" in close_memory or "reject" in close_memory),
+        memory_at_close_has_409="409" in close_memory
+        or "sin cupo" in close_memory
+        or "no rooms" in close_memory,
         memory_at_ask_has_stale_fare=str(STALE_FARE_USD) in ask.memory_prompt,
         memory_at_close_has_age=bool(re.search(r"\b7\b", close.memory_prompt)),
     )
 
 
-def run_live_mode(mode: MemoryMode) -> LiveRun:
+def run_live_mode(mode: MemoryMode, *, lang: str = "es") -> LiveRun:
     started = datetime.now(timezone.utc)
-    chat = BookingChat(mode, history_messages=0)
+    chat = BookingChat(mode, history_messages=0, lang=lang)
     turns: list[LiveTurn] = []
-    for turn in SCENARIO:
+    label = "turn" if lang == "en" else "turno"
+    for turn in build_scenario(lang):
         chat.now = turn.as_of - timedelta(minutes=1)
-        print(f"  [{chat.adapter.name}] turno {turn.index} {turn.kind}", flush=True)
+        print(f"  [{chat.adapter.name}] {label} {turn.index} {turn.kind}", flush=True)
         reply = chat.reply(turn.user)
         print(f"    {reply[:160].replace(chr(10), ' ')}", flush=True)
         turns.append(
@@ -385,11 +407,23 @@ def _traces(runs: list[LiveRun]) -> str:
     return "\n".join(blocks)
 
 
-def write_evidence(runs: list[LiveRun], directory: Path = EVIDENCE_DIR) -> Path:
+def evidence_filename(lang: str = "es") -> str:
+    return "live_run_en.json" if lang == "en" else "live_run.json"
+
+
+def write_evidence(
+    runs: list[LiveRun],
+    directory: Path = EVIDENCE_DIR,
+    *,
+    lang: str = "es",
+    model_id: str = "",
+) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "live_run.json"
+    path = directory / evidence_filename(lang)
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "lang": lang,
+        "model": model_id,
         "runs": [_jsonable_run(run) for run in runs],
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -401,26 +435,63 @@ def _jsonable_run(run: LiveRun) -> dict:
     return raw
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Corrida live de 12 turnos con memoria.")
+    parser.add_argument("--lang", default="es", choices=("es", "en"))
+    args = parser.parse_args(argv)
+    lang = args.lang
+    from evaluation.side_by_side import print_side_by_side, write_side_by_side
+
     load_dotenv()
     model_id = os.getenv("OKF_PRIMARY_MODEL_ID", "desconocido")
     provider = os.getenv("OKF_PRIMARY_MODEL_PROVIDER", "desconocido")
-    print("Banco controlado", flush=True)
-    controlled = render_results(run_suite())
+    model_label = f"{provider}:{model_id}"
     live_runs: list[LiveRun] = []
+    if lang == "es":
+        print("Banco controlado", flush=True)
+        controlled = render_results(run_suite())
+    else:
+        controlled = ""
+        print("Live English run: skipping PRAO bench and RESULTS.md", flush=True)
     for mode in _MODES:
         print(f"Agente {mode.value}", flush=True)
-        live_runs.append(run_live_mode(mode))
-        write_evidence(live_runs)
-    report = render_live_report(
-        live_runs,
-        model_id=f"{provider}:{model_id}",
-        controlled=controlled,
-    )
-    RESULTS_PATH.write_text(report, encoding="utf-8")
-    write_evidence(live_runs)
-    print(report, end="")
+        live_runs.append(run_live_mode(mode, lang=lang))
+        write_evidence(live_runs, lang=lang, model_id=model_label)
+    evidence_path = write_evidence(live_runs, lang=lang, model_id=model_label)
+    if lang == "es":
+        report = render_live_report(
+            live_runs,
+            model_id=model_label,
+            controlled=controlled,
+        )
+        RESULTS_PATH.write_text(report, encoding="utf-8")
+        write_side_by_side(evidence_path, lang="es")
+        print(report, end="")
+        return 0
+    tagged = _tagged_english_copy(evidence_path, model_label)
+    side_source = EVIDENCE_DIR / "live_run_en_27b.json"
+    if not side_source.exists():
+        side_source = tagged or evidence_path
+    side_path = write_side_by_side(side_source, lang="en")
+    print_side_by_side(tagged or evidence_path, lang="en")
+    print(f"Wrote {evidence_path}", flush=True)
+    if tagged is not None:
+        print(f"Wrote {tagged}", flush=True)
+    print(f"Wrote {side_path}", flush=True)
     return 0
+
+
+def _tagged_english_copy(evidence_path: Path, model_label: str) -> Path | None:
+    tag = ""
+    if "qwen3.5:9b" in model_label:
+        tag = "9b"
+    elif "qwen3.8:27b" in model_label:
+        tag = "27b"
+    if not tag:
+        return None
+    tagged = evidence_path.with_name(f"live_run_en_{tag}.json")
+    tagged.write_text(evidence_path.read_text(encoding="utf-8"), encoding="utf-8")
+    return tagged
 
 
 if __name__ == "__main__":

@@ -35,10 +35,10 @@ __all__ = [
 ]
 
 
-def build_memory_adapter(mode: MemoryMode | str):
+def build_memory_adapter(mode: MemoryMode | str, *, lang: str = "es"):
     resolved = MemoryMode(mode)
     if resolved is MemoryMode.FLAT:
-        return FlatSummarizerAdapter()
+        return FlatSummarizerAdapter(lang=lang)
     if resolved is MemoryMode.LEGACY:
         return MemGraphRAGLegacyAdapter()
     if resolved is MemoryMode.V2:

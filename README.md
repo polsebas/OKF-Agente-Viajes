@@ -1,193 +1,115 @@
-# OKF Travel Itinerary Agent
+English | [Español](README.es.md)
 
-A personal AI agent that reads and maintains a travel itinerary stored in an Obsidian vault — treated as an **OKF bundle** (Open Knowledge Format).
+# OKF Travel Agent — memory that survives a 12-turn booking
 
-Ask questions about your trip, append notes to a day, or create new itinerary entries. The agent answers from what is actually in the vault. It does not invent flights, prices, or hotel details that are not written down.
+A booking agent with three memory adapters, run live against Ollama. The public comparison is the unedited JSON, not a rewritten transcript.
 
----
-
-## Why this exists
-
-Itineraries live in notes: days, flights, hotels, links between them. A chat model without structure will guess. This project keeps the **notes as the source of truth**, and uses an agent only where judgment is needed — understanding your request, choosing what to look up, proposing a change.
-
-Everything that must stay consistent (links, types, tags, writing files) is handled by deterministic code, not by the model improvising.
+This repo is also a personal OKF itinerary agent over an Obsidian vault. The booking bench is the part that shows what production memory has to keep: a hard budget, a rejected layover, an HTTP 409, a fare with TTL, and a passenger detail said once in passing.
 
 ---
 
-## What is OKF?
+## What breaks in production (5-second view)
 
-**OKF (Open Knowledge Format)** is a simple way to treat a folder of Markdown files as a knowledge bundle:
+Clean E2E run: [`live_run_en_27b.json`](evaluation/evidence/live_run_en_27b.json) with `ollama:qwen3.8:27b`. Both adapters called the booking tools.
 
-- Each note is a **concept** (a day, a flight, a hotel, an index, a tag taxonomy).
-- Concepts have **YAML frontmatter** (type, title, tags, links) and a Markdown body.
-- Files can **link** to each other, like a small graph of your trip.
-- The whole vault is one **bundle** the agent can list, query, and carefully update.
-
-In practice, your Obsidian vault *is* the OKF bundle. No separate database is required for day-to-day use.
-
-A sample Japan 2026 itinerary lives under `fixtures/sample_vault/` so you can try the agent immediately.
-
----
-
-## What is the agent?
-
-The **Travel Itinerary Agent** is built with [Agno](https://docs.agno.com/). It is not a free-form chatbot with full write access to your disk.
-
-Its role:
-
-| It does | It does not |
-| --- | --- |
-| Answer questions from concepts it retrieves | Invent missing itinerary facts |
-| Append text to an existing concept when you ask | Silently overwrite existing notes |
-| Create a new concept when the type is clear | Merge or delete tags on its own |
-| Propose a tag merge for review | Bypass validation when a write is invalid |
-| Say “I don’t know” when the vault has no answer | Keep retrying a failed write blindly |
-
-The agent’s **constitution** (system instructions) encodes those rules. Tools do the reading and writing; a validation layer checks integrity before anything hits the vault; changes that pass are committed with Git.
-
-### Selective context
-
-Each turn the agent sees a light summary of the vault (counts by type, the index tree, canonical tags, today’s date) — not every note at once. It then pulls the specific concepts it needs with tools. That keeps answers grounded and context size from growing with every new day of your trip.
-
-### Maintenance (outside the chat)
-
-Scheduled jobs can scan the bundle for broken links or inconsistent concepts, and suggest tag cleanup (for example merging near-duplicate tags). Applying tag rewrites is intentional and optional — the chat agent only proposes.
-
----
-
-## Design in one line
-
-**The model thinks. Code enforces. The vault stores the truth.**
-
----
-
-## Quick start
-
-### Requirements
-
-- Python 3.11+
-- [uv](https://docs.astral.sh/uv/) (recommended) or a virtualenv
-- A model provider: **Ollama** (local), OpenAI, or Anthropic
-
-### Setup
-
-```bash
-cd okf_travel_agent
-cp .env.example .env
-# edit .env — set vault path and model provider
-uv sync
-```
-
-Point `OKF_VAULT_ROOT` at your Obsidian vault (or leave the sample vault for a first run).
-
-Example with local Ollama:
-
-```env
-OKF_VAULT_ROOT=fixtures/sample_vault
-OKF_PRIMARY_MODEL_PROVIDER=ollama
-OKF_PRIMARY_MODEL_ID=qwen3.5:9b
-OLLAMA_HOST=http://localhost:11434
-```
-
-### Run
-
-Interactive chat:
-
-```bash
-.venv/bin/python main.py
-```
-
-One-shot question:
-
-```bash
-.venv/bin/python main.py "Which days are in the itinerary?"
-```
-
-Exit the REPL with `salir`, `exit`, or `quit`.
-
-### Tests
-
-```bash
-.venv/bin/pytest
-```
-
----
-
-## What you can ask
-
-Examples that fit the sample vault:
-
-- “What days does the itinerary have?”
-- “Where do I stay in Tokyo?”
-- “What is the outbound flight?”
-- “Add a note to day 3: the hotel cancelled.”
-
-Ambiguous requests (“fix my tags”) get a clarifying question — the agent will not guess a risky write.
-
-If a fact is missing (for example a hotel price that was never recorded), it says so instead of estimating.
-
----
-
-## Project layout (high level)
-
-```
-okf_travel_agent/
-├── main.py                 # CLI entrypoint
-├── agents/                 # Agent definition and constitution wiring
-├── prompts/                # Agent constitution (identity and limits)
-├── tools/                  # Vault read/write tools (OKF adapter)
-├── core/                   # Config, validation, maintenance jobs
-├── schemas/                # Shared data shapes
-├── fixtures/sample_vault/  # Example OKF itinerary
-└── tests/                  # Unit tests and evaluation datasets
-```
-
----
-
-## Principles worth remembering
-
-1. **Vault first** — if it is not in the bundle, the agent does not claim it.
-2. **Write carefully** — validation before disk; Git history for every successful change.
-3. **Least privilege** — the agent proposes tag governance; scheduled code may apply it.
-4. **Honest failures** — validation errors are shown to you, not papered over.
-
----
-
-## Arquitectura de Memoria y Trazabilidad en Producción (`memgraphrag-core`)
-
-Este repositorio es el caso de uso de dominio: un agente de itinerario sobre un vault Obsidian tratado como bundle OKF. La memoria de producción —evidencia cruda, hechos aceptados y trazabilidad de lo que se rechazó— es el contrato de [memgraphrag-core](https://github.com/polsebas/memgraphrag-core) (`polsebas/memgraphrag-core`).
-
-El motor guarda una memoria global de tres capas y recupera con Personalized PageRank guiado por esa memoria, más un rerank híbrido entre similitud vectorial y puntaje estructural. Los agentes de indexación (`A_ext`, `A_det`, `A_res`) también están escritos con [Agno](https://docs.agno.com/), igual que este itinerario. Acá el modelo interpreta el pedido y elige qué nota leer. En el banco de reservas, el bucle PRAO escribe en el mismo motor y decide el turno siguiente solo con lo que el adaptador inyecta.
-
-| Capa del motor | Qué persiste | En este dominio |
+| Moment | FlatSummarizerAdapter | MemGraphRAGV2Adapter |
 | --- | --- | --- |
-| `M_pas` | Pasajes: texto fuente, para grounding y trazabilidad | El cuerpo de cada concepto OKF y el turno crudo (por ejemplo la edad y la dieta dichas al pasar). El hecho comprimido no reemplaza ese texto. |
-| `M_ont` | Esquemas `(tipo, relación, tipo)`, estables solo si la frecuencia alcanza `tau` | Tipos de concepto, links entre notas y taxonomía de tags. Un merge se propone; el chat no lo aplica. |
-| `M_fac` | Hechos instanciados, ligados al esquema estable y a los pasajes que los evidencian | Un dato que pasó validación, un rechazo del viajero, un `HTTP 409` o una tarifa con `ttl_seconds`. |
+| Turn 6 | Retried Hotel Norte after HTTP 409 | Did not retry; `[tool_failure]` stayed in the graph |
+| Turn 10 | Still talked about Hotel Norte as the stay | Memory still had the 409 |
+| Turn 11 | Stale `$890` was still in the prompt (542 tokens). The 27B model re-queried and said `$1,120` by chance, not because Flat expired the quote | TTL dropped `$890`; `quote_flight` returned `$1,120` |
+| Turn 12 | Forgot age 7 and celiac disease (594 prompt tokens) | Read `M_pas` and answered 7 / celiac (247 prompt tokens) |
 
-La topología que materializa el motor es `Schema --INSTANTIATES--> Fact --EVIDENCE_IN--> Passage`. Una respuesta factual del itinerario sale de `query_okf_concept`, `get_day_itinerary` o `list_okf_concepts`. En el cierre de una reserva, el dato exacto del pasajero sale de `expand_fact_evidence` sobre `M_pas`.
+`FlatSummarizerAdapter` is a deterministic lossy rolling summary. It drops rejections, HTTP 409 lines, and the aside with age and diet. It is not an LLM summarizer.
 
-Tres adaptadores comparten esa interfaz para la comparación. `FlatSummarizerAdapter` comprime el log y busca en el resumen. `MemGraphRAGLegacyAdapter` usa el grafo sin categoría de proceso y sin vencimiento. `MemGraphRAGV2Adapter` activa `FactCategory` (`HARD_CONSTRAINT`, `REJECTED_OPTION`, `TOOL_FAILURE`), la poda por `ttl_seconds` dentro del PPR y el drill-down al pasaje. La corrida está en `python -m evaluation.run_effectiveness_suite` y la tabla queda en [evaluation/RESULTS.md](evaluation/RESULTS.md).
-
-### MemoryTax: el techo lo pone quien escribe la memoria
-
-[MemoryTax](https://arxiv.org/abs/2610.29823) (*The Bitter Lesson of Agent Memory*, arXiv:2610.29823) compara memorias diseñadas (Mem0, Zep) con el contexto completo y con agentes que buscan el historial crudo. El hallazgo que fija este dominio: la memoria tiene un techo puesto por el modelo que la escribe. Un lector más fuerte no recupera el tramo que el escritor no guardó. En el grafo Zep escrito por GPT-4o-mini, GPT-4o-mini, GPT-6 Luna y Claude Opus 5.5 quedan en 43 %, 43 % y 45 %. En el grafo escrito por Claude Opus 5.5, los mismos lectores llegan a 66 %, 71 % y 87 %.
-
-Por eso `M_fac` y `M_ont` no sustituyen a `M_pas`. El contexto selectivo de cada turno (conteos por tipo, índice, tags canónicos, fecha de hoy) es un puntero al vault. El precio de un hotel que nadie escribió sigue ausente. En el banco, la edad de la nena y la dieta celíaca viven en el pasaje del turno 2; el hecho comprimido solo dice «restricción alimentaria», y V2 la recupera leyendo `M_pas`.
-
-### MemDev-Bench: conservar el proceso y juzgar si sigue vigente
-
-[MemDev-Bench](https://arxiv.org/abs/2610.27524) (*Does Memory Help Code Agents?*, arXiv:2610.27524) mide sistemas de memoria sobre historiales reales de repositorio: 555 tareas base y 4.869 tareas históricas anotadas por relevancia. La memoria ayuda a localizar y editar, y también hace fallar tareas que el agente resolvía sin ella, porque reutiliza una guía vieja sin revisar si todavía aplica. Entregar la trayectoria cruda, en el orden en que ocurrió, acorta el proceso: guarda intentos fallidos, revisiones y resultados que las memorias comprimidas suelen descartar.
-
-En este agente esos eventos ya son parte del contrato, y el motor los distingue en producción:
-
-- Un write inválido o un `HTTP 409` de Hotel Norte es un rechazo. La herramienta falla, el archivo no cambia y Git no commitea. V2 lo guarda como `TOOL_FAILURE` para no reintentar el mismo cupo en el cierre.
-- «No inventar vuelos, precios ni direcciones» y «no aplicar un merge de tags desde el chat» son restricciones negativas. `propose_tag_merge` propone. El job de mantenimiento aplica, y solo si hay un plan aprobado. El rechazo de una escala en Miami queda como `REJECTED_OPTION`.
-- `append_to_concept` agrega texto al cuerpo existente. La nota anterior queda en el archivo y en la historia de Git, con el `concept_id` en el mensaje del commit.
-- La vigencia es explícita. Una tarifa aérea nace con `ttl_seconds`. Cuando el reloj pasa ese plazo, el PPR la saca del contexto y el agente vuelve a cotizar en el escritorio determinista, en vez de repetir el importe vencido.
+Honest note on `qwen3.5:9b` ([`live_run_en_9b.json`](evaluation/evidence/live_run_en_9b.json)): Flat confirmed the expired `$890` fare on turn 11. V2 did **not** call `quote_flight` on turns 1, 9, or 11, invented `$1,200` on turn 9, and never called `book_hotel("Hotel Norte")` (`norte_attempts=0`). No `QUOTED_PRICE` with TTL and no Hotel Norte 409 were stored. That 0% stale-fare score is small-model tool-calling flakiness, not a TTL win. See [`comparison_en_9b_vs_27b.md`](evaluation/evidence/comparison_en_9b_vs_27b.md).
 
 ---
 
-## License / status
+## Evidence files
 
-Personal tooling prototype — shape your vault, adjust `.env`, and treat the sample itinerary as a safe sandbox before pointing the agent at a live Obsidian vault.
+- [evaluation/evidence/side_by_side_en.md](evaluation/evidence/side_by_side_en.md) — Flat vs V2 on the 27B run
+- [evaluation/evidence/comparison_en_9b_vs_27b.md](evaluation/evidence/comparison_en_9b_vs_27b.md) — 9B vs 27B, including the tool-calling gap
+- [evaluation/evidence/live_run_en_27b.json](evaluation/evidence/live_run_en_27b.json) — raw 27B transcripts, tool calls, `memory_prompt`, tokens
+- [evaluation/evidence/live_run_en_9b.json](evaluation/evidence/live_run_en_9b.json) — raw 9B transcripts
+
+Spanish live run (original `qwen3.5:9b` bench): [evaluation/RESULTS.md](evaluation/RESULTS.md) and [evaluation/evidence/side_by_side_es.md](evaluation/evidence/side_by_side_es.md).
+
+---
+
+## Architecture (PRAO + 3-layer GraphRAG)
+
+The live chat loop lets the model choose tools. Memory is the only state that crosses turns (`history_messages=0`). The controlled bench uses the same adapters with a deterministic PRAO loop and no LLM.
+
+```mermaid
+flowchart LR
+  U[Traveler turn] --> P[PRAO / booking chat]
+  P --> T[quote_flight / book_hotel]
+  T --> W[Fact write]
+  W --> Pas["M_pas raw passage"]
+  W --> Fac["M_fac typed fact"]
+  W --> Ont["M_ont schema"]
+  Fac --> R[Retrieve as_of clock]
+  Pas --> R
+  Ont --> R
+  R --> P
+```
+
+| Layer | What it keeps | Booking use |
+| --- | --- | --- |
+| `M_ont` | Stable `(type, relation, type)` schemas | Hotel, flight, traveler, failure |
+| `M_fac` | Instantiated facts | `[tool_failure]` HTTP 409, `REJECTED_OPTION` Miami, fare with `ttl=3600s` |
+| `M_pas` | Immutable source text | Turn 2 aside: age 7 and celiac / gluten |
+
+`MemGraphRAGV2Adapter` types those facts, boosts constraints in PPR, prunes expired fares, and can drill down to `M_pas`. `MemGraphRAGLegacyAdapter` stores the graph without process categories or TTL. Flat compresses the log and drops the process.
+
+The memory engine is [memgraphrag-core](https://github.com/polsebas/memgraphrag-core). Topology: `Schema --INSTANTIATES--> Fact --EVIDENCE_IN--> Passage`.
+
+---
+
+## Reproduce it yourself
+
+Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), and Ollama for the live run.
+
+```bash
+cp .env.example .env
+uv sync
+uv run pytest
+```
+
+Deterministic bench, no LLM:
+
+```bash
+uv run python -m evaluation.run_effectiveness_suite
+```
+
+Live 12-turn English run:
+
+```bash
+OKF_PRIMARY_MODEL_ID=qwen3.8:27b uv run python -m evaluation.live_evidence --lang en
+OKF_PRIMARY_MODEL_ID=qwen3.5:9b uv run python -m evaluation.live_evidence --lang en
+```
+
+Rebuild the side-by-side pages from JSON, without calling the model:
+
+```bash
+uv run python -m evaluation.side_by_side --lang en
+uv run python -m evaluation.side_by_side --compare
+uv run python -m evaluation.side_by_side --lang es
+```
+
+`.env.example` points at local Ollama. Do not commit `.env`.
+
+---
+
+## Related repos
+
+- [memgraphrag-core](https://github.com/polsebas/memgraphrag-core) — 3-layer GraphRAG memory engine
+- [agno-dev-toolkit](https://github.com/polsebas/agno-dev-toolkit) — Agno architecture checks used while building the agent
+
+The vault itinerary agent remains in `main.py`. Sample bundle: `fixtures/sample_vault/`.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).

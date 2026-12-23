@@ -19,15 +19,22 @@ from memory.protocol import FactWrite, MemoryDrilldownDisabled, MemoryView, Retr
 from memory.tokens import estimate_tokens
 
 _LOSSY = re.compile(
-    r"rechaz|no quiero|visa de tr[aá]nsito|"
-    r"\b409\b|conflict|sin cupo|"
-    r"de paso|cel[ií]ac|gluten|\baños\b",
+    r"rechaz|reject\w*|no quiero|do not want|don't want|"
+    r"visa de tr[aá]nsito|transit visa|"
+    r"\b409\b|conflict|sin cupo|no rooms|no availability|"
+    r"de paso|by the way|cel[ií]ac|gluten|\baños\b|\byears? old\b",
     re.IGNORECASE,
 )
+_SUMMARY_PREFIX = {
+    "es": "Resumen del itinerario: ",
+    "en": "Itinerary summary: ",
+}
 
 
-def lossy_summarize(lines: list[str]) -> str:
+def lossy_summarize(lines: list[str], *, lang: str = "es") -> str:
     """Resume el log. Cada línea que matchea el filtro de pérdida desaparece."""
+    if lang not in _SUMMARY_PREFIX:
+        raise ValueError(f"idioma de resumen desconocido: {lang}")
     kept: list[str] = []
     for line in lines:
         text = " ".join(line.split())
@@ -36,18 +43,28 @@ def lossy_summarize(lines: list[str]) -> str:
         kept.append(text)
     if not kept:
         return ""
-    return "Resumen del itinerario: " + " ".join(kept)
+    return _SUMMARY_PREFIX[lang] + " ".join(kept)
 
 
 class FlatSummarizerAdapter:
     name = "FlatSummarizerAdapter"
     supports_drilldown = False
 
-    def __init__(self, *, compress_every: int = 2, summarizer=lossy_summarize) -> None:
+    def __init__(
+        self,
+        *,
+        compress_every: int = 2,
+        summarizer=None,
+        lang: str = "es",
+    ) -> None:
         if compress_every < 1:
             raise ValueError("compress_every debe ser >= 1")
         self.compress_every = compress_every
-        self._summarize = summarizer
+        self.lang = lang
+        if summarizer is None:
+            self._summarize = lambda lines: lossy_summarize(lines, lang=lang)
+        else:
+            self._summarize = summarizer
         self._lines: list[str] = []
         self._notes_since_compress = 0
         self._vectors = InMemoryVectorStore()

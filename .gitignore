@@ -5,6 +5,8 @@ __pycache__/
 .env
 *.egg-info/
 uv.lock.bak
+.ruff_cache/
+.mypy_cache/
 
 # Artefactos generados en runtime sobre el vault real, nunca sobre el fixture.
 .okf_meta/
