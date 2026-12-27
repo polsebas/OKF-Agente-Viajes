@@ -14,7 +14,7 @@ from agents.booking import FARE_TTL_SECONDS, BookingConflict, BookingDesk
 from core.config import get_resilient_model
 from evaluation.scenario import BASE
 from memory import MemoryMode, build_memory_adapter
-from memory.protocol import FactWrite
+from memory.protocol import BOOKED, BOOKING_FAILED, FactWrite
 
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -72,6 +72,7 @@ La memoria recuperada es lo que sabés de antes. No contradigas un rechazo ni un
         "no_drilldown": "Este modo de memoria no abre el pasaje crudo.",
         "missing_passage": "No encontré ese pasaje ({exc}).",
         "book_success": None,
+        "booked_status": "reserva confirmada",
     },
     "en": {
         "tool_status": {
@@ -126,6 +127,7 @@ Retrieved memory is what you already know. Do not contradict a rejection or a fa
         "no_drilldown": "This memory mode does not open the raw passage.",
         "missing_passage": "I could not find that passage ({exc}).",
         "book_success": "booking confirmed at {name}",
+        "booked_status": "booking confirmed",
     },
 }
 
@@ -269,7 +271,7 @@ class BookingChat:
         adapter = self.adapter
         copy = self.copy
         try:
-            return self._booking_success(nombre, desk.book_hotel(nombre))
+            confirmation = self._booking_success(nombre, desk.book_hotel(nombre))
         except BookingConflict as exc:
             passage = (
                 str(exc)
@@ -284,7 +286,7 @@ class BookingChat:
                         passage=passage,
                         head=exc.resource,
                         head_type="Hotel",
-                        relation="BOOKING_FAILED",
+                        relation=BOOKING_FAILED,
                         tail=exc.resource,
                         tail_type="Error",
                         schema_text=copy["conflict_schema"].format(resource=exc.resource),
@@ -304,6 +306,24 @@ class BookingChat:
                 resource=exc.resource,
                 alternative=alternative,
             )
+        status = copy["booked_status"]
+        asyncio.run(
+            adapter.awrite(
+                FactWrite(
+                    passage=confirmation,
+                    head=nombre,
+                    head_type="Hotel",
+                    relation=BOOKED,
+                    tail=status,
+                    tail_type="BookingStatus",
+                    schema_text=f"hotel {status}",
+                    prompt_text=f"{nombre} {BOOKED} {status}",
+                    as_of=self.now,
+                    category="declarative",
+                )
+            )
+        )
+        return confirmation
 
     def _quote_flight(self) -> str:
         price = self.desk.quote_flight(self.now)

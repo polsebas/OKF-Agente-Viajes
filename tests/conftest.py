@@ -1,9 +1,18 @@
+import os
 import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 FIXTURE_VAULT = Path(__file__).resolve().parent.parent / "fixtures" / "sample_vault"
+
+
+@pytest.fixture(autouse=True)
+def _entorno_aislado():
+    """BookingChat carga ``.env``: lo que agregue no tiene que llegar al test siguiente."""
+    with patch.dict(os.environ):
+        yield
 
 
 @pytest.fixture

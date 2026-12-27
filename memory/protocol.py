@@ -16,6 +16,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional, Protocol
 
+# Estado del viaje: lo escribe el código al reservar, nunca el modelo.
+BOOKED = "BOOKED"
+BOOKING_FAILED = "BOOKING_FAILED"
+
 
 class MemoryMode(str, Enum):
     FLAT = "flat_summarizer"
