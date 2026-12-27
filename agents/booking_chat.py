@@ -55,8 +55,9 @@ La memoria recuperada es lo que sabés de antes. No contradigas un rechazo ni un
         "conflict_prompt": "{resource} BOOKING_FAILED HTTP 409 Conflict sin cupo",
         "conflict_none": "HTTP {status} Conflict: sin cupo en {resource}. No lo reintentes.",
         "conflict_alt": (
-            "HTTP {status} Conflict: sin cupo en {resource}. "
-            "No lo reintentes. {confirmed}."
+            "HTTP {status} Conflict: sin cupo en {resource}. No lo reintentes. "
+            "{alternative} tiene cupo, pero no está reservado: proponéselo al viajero "
+            "y esperá su confirmación antes de reservarlo."
         ),
         "quote_passage": "Cotización EZE-MAD: {price} USD",
         "quote_schema": "tarifa aérea cotización vuelo precio",
@@ -108,8 +109,9 @@ Retrieved memory is what you already know. Do not contradict a rejection or a fa
         "conflict_prompt": "{resource} BOOKING_FAILED HTTP 409 Conflict no rooms",
         "conflict_none": "HTTP {status} Conflict: no rooms at {resource}. Do not retry it.",
         "conflict_alt": (
-            "HTTP {status} Conflict: no rooms at {resource}. "
-            "Do not retry it. {confirmed}."
+            "HTTP {status} Conflict: no rooms at {resource}. Do not retry it. "
+            "{alternative} has rooms, but it is not booked: offer it to the traveler "
+            "and wait for their confirmation before booking it."
         ),
         "quote_passage": "Quote EZE-MAD: {price} USD",
         "quote_schema": "airfare flight quote price",
@@ -297,11 +299,10 @@ class BookingChat:
                 return copy["conflict_none"].format(
                     status=exc.status, resource=exc.resource
                 )
-            confirmed = self._booking_success(alternative, desk.book_hotel(alternative))
             return copy["conflict_alt"].format(
                 status=exc.status,
                 resource=exc.resource,
-                confirmed=confirmed,
+                alternative=alternative,
             )
 
     def _quote_flight(self) -> str:
