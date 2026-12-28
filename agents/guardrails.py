@@ -15,8 +15,9 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import Iterable
-from enum import StrEnum
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -24,6 +25,11 @@ from uuid import uuid4
 from agents.booking import BookingConflict, BookingDesk
 
 logger = logging.getLogger("okf_travel_agent.guardrails")
+
+BLOCK_REASON_SCHEMA_VERSION = "1.0"
+_AVAILABILITY_CODES = frozenset(
+    {"availability_conflict", "no_rooms", "sold_out", "conflict", "http_409"}
+)
 
 
 class Layer(StrEnum):
@@ -34,9 +40,183 @@ class Layer(StrEnum):
     DEPENDENCIES = "Graph: dependencies"
 
 
+class BlockReason(str, Enum):
+    """Causas cerradas de un ``blocked``. El código ramifica solo sobre este valor."""
+
+    MISSING_INPUT = "missing_input"
+    CONTRADICTORY_INPUT = "contradictory_input"
+    PROVIDER_CONFLICT = "provider_conflict"
+    UNAPPROVED_ACTION = "unapproved_action"
+    UNKNOWN = "unknown"
+
+
+class BlockRoute(StrEnum):
+    """Qué hace el controlador ante un bloqueo. Sale de ``BlockReason``, nunca de ``note``."""
+
+    ASK_MISSING = "ask_missing"
+    ASK_CONTRADICTION = "ask_contradiction"
+    PROPOSE_ALTERNATIVE = "propose_alternative"
+    ASK_APPROVAL = "ask_approval"
+    ESCALATE_HUMAN = "escalate_human"
+
+
+_ROUTES = {
+    BlockReason.MISSING_INPUT: BlockRoute.ASK_MISSING,
+    BlockReason.CONTRADICTORY_INPUT: BlockRoute.ASK_CONTRADICTION,
+    BlockReason.PROVIDER_CONFLICT: BlockRoute.PROPOSE_ALTERNATIVE,
+    BlockReason.UNAPPROVED_ACTION: BlockRoute.ASK_APPROVAL,
+    BlockReason.UNKNOWN: BlockRoute.ESCALATE_HUMAN,
+}
+
+
+def parse_block_reason(value: object) -> BlockReason:
+    """Acepta solo miembros del enum cerrado. Un texto libre no se interpreta."""
+    if isinstance(value, BlockReason):
+        return value
+    if isinstance(value, str):
+        try:
+            return BlockReason(value)
+        except ValueError as exc:
+            raise ValueError(f"BlockReason fuera del enum cerrado: {value!r}") from exc
+    raise ValueError(f"BlockReason fuera del enum cerrado: {value!r}")
+
+
+@dataclass(frozen=True)
+class BlockVerdict:
+    """Veredicto versionado. ``note`` es para el humano: el código no lo lee para decidir."""
+
+    reason: BlockReason
+    evidence: tuple[str, ...]
+    confidence: float
+    note: str
+    schema_version: str = BLOCK_REASON_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reason", parse_block_reason(self.reason))
+        evidence = tuple(self.evidence)
+        if any(not isinstance(item, str) or not item for item in evidence):
+            raise ValueError("evidence debe ser una secuencia de strings no vacíos")
+        object.__setattr__(self, "evidence", evidence)
+        if isinstance(self.confidence, bool) or not isinstance(self.confidence, (int, float)):
+            raise ValueError("confidence debe ser un número")
+        confidence = float(self.confidence)
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("confidence fuera de [0.0, 1.0]")
+        object.__setattr__(self, "confidence", confidence)
+        if not isinstance(self.note, str):
+            raise ValueError("note debe ser str")
+        if self.schema_version != BLOCK_REASON_SCHEMA_VERSION:
+            raise ValueError(f"schema_version no soportada: {self.schema_version!r}")
+
+
+def parse_block_verdict(payload: BlockVerdict | Mapping[str, Any]) -> BlockVerdict:
+    """Reconstruye un veredicto. Rechaza causas fuera del enum y schemas ajenos."""
+    if isinstance(payload, BlockVerdict):
+        return payload
+    if not isinstance(payload, Mapping):
+        raise ValueError("el veredicto tiene que ser BlockVerdict o un mapping")
+    evidence = payload.get("evidence", ())
+    if isinstance(evidence, str):
+        raise ValueError("evidence no puede ser un string suelto")
+    return BlockVerdict(
+        reason=payload.get("reason"),  # type: ignore[arg-type]
+        evidence=tuple(evidence),
+        confidence=payload.get("confidence"),  # type: ignore[arg-type]
+        note=payload.get("note", ""),
+        schema_version=payload.get("schema_version", BLOCK_REASON_SCHEMA_VERSION),
+    )
+
+
+def route_block(reason: BlockReason | str) -> BlockRoute:
+    """Ramifica solo sobre ``reason``. Cualquier valor fuera del enum se rechaza."""
+    parsed = parse_block_reason(reason)
+    try:
+        return _ROUTES[parsed]
+    except KeyError as exc:
+        raise ValueError(f"BlockReason fuera del enum cerrado: {parsed!r}") from exc
+
+
+def route_verdict(verdict: BlockVerdict | Mapping[str, Any]) -> BlockRoute:
+    """La rama sale de ``verdict.reason``. ``note`` no entra en la decisión."""
+    return route_block(parse_block_verdict(verdict).reason)
+
+
+def classify_provider_error(
+    *,
+    status: int | None = None,
+    code: str = "",
+    resource: str = "",
+    detail: str = "",
+    error: str = "",
+) -> BlockVerdict:
+    """Clasifica un fallo de proveedor. El estado estructurado gana sobre la prosa del body."""
+    evidence: list[str] = []
+    if status is not None:
+        evidence.append(f"http_status:{status}")
+    if code:
+        evidence.append(f"error_code:{code}")
+    if resource:
+        evidence.append(f"resource:{resource}")
+    structured_conflict = status == 409 or code.casefold() in _AVAILABILITY_CODES
+    if structured_conflict:
+        return BlockVerdict(
+            reason=BlockReason.PROVIDER_CONFLICT,
+            evidence=tuple(evidence) or ("provider_conflict",),
+            confidence=1.0,
+            note="conflicto de proveedor",
+        )
+    if detail:
+        evidence.append(f"detail:{detail[:160]}")
+    if error:
+        evidence.append(f"error:{error}")
+    if not evidence:
+        evidence.append("provider_error:unspecified")
+    return BlockVerdict(
+        reason=BlockReason.UNKNOWN,
+        evidence=tuple(evidence),
+        confidence=0.2,
+        note="el proveedor devolvió un error ambiguo; hace falta revisión humana",
+    )
+
+
+def verdict_from_conflict(exc: BookingConflict) -> BlockVerdict:
+    attached = getattr(exc, "verdict", None)
+    if isinstance(attached, BlockVerdict):
+        return attached
+    return classify_provider_error(
+        status=getattr(exc, "status", None),
+        code=str(getattr(exc, "code", "") or ""),
+        resource=getattr(exc, "resource", "") or "",
+        detail=getattr(exc, "detail", "") or str(exc),
+        error=type(exc).__name__,
+    )
+
+
+def reconcile_upstream_classification(
+    structured: BlockVerdict, upstream: BlockVerdict | Mapping[str, Any]
+) -> BlockVerdict:
+    """Una clasificación de arriba cumple el mismo contrato. El 409 estructurado no se pisa."""
+    parsed = parse_block_verdict(upstream)
+    if (
+        structured.reason is BlockReason.PROVIDER_CONFLICT
+        and parsed.reason is not BlockReason.PROVIDER_CONFLICT
+    ):
+        raise ValueError(
+            "la clasificación upstream contradice el estado estructurado del proveedor"
+        )
+    return structured if structured.reason is BlockReason.PROVIDER_CONFLICT else parsed
+
+
 class ActionBlocked(Exception):
-    def __init__(self, layer: Layer, hotel: str, reason: str) -> None:
+    def __init__(
+        self,
+        layer: Layer,
+        hotel: str,
+        reason: str,
+        verdict: BlockVerdict | None = None,
+    ) -> None:
         self.layer, self.hotel, self.reason = layer, hotel, reason
+        self.verdict = verdict
         super().__init__(f"{layer.value}: {hotel}: {reason}")
 
 
@@ -291,6 +471,8 @@ class ActionGateway:
         self.policy = PermissionPolicy()
         self.ledger = BookingLedger(trip_id or uuid4().hex, ledger_path)
         self.events: list[dict[str, Any]] = []
+        self.last_verdict: BlockVerdict | None = None
+        self.escalated: set[str] = set()
 
     @property
     def booked(self) -> list[str]:
@@ -309,13 +491,55 @@ class ActionGateway:
         """Deja pasar o levanta ``ActionBlocked``. Repetir una reserva hecha no la duplica."""
         if hotel in self.booked:
             return
-        layer, reason = Layer.RESOURCE_SCOPE, "ya respondió HTTP 409"
-        if hotel not in failed:
-            if self.policy.approved({*self.desk.inventory, hotel}) == hotel:
-                return
-            layer, reason = Layer.PERMISSIONS, "el viajero no lo aprobó"
-        self.log("action_blocked", layer, hotel=hotel, reason=reason)
-        raise ActionBlocked(layer, hotel, reason)
+        if hotel in self.escalated:
+            previous = self.last_verdict
+            if previous is not None and previous.reason is BlockReason.UNKNOWN:
+                verdict = previous
+            else:
+                verdict = BlockVerdict(
+                    reason=BlockReason.UNKNOWN,
+                    evidence=(f"resource:{hotel}", "escalation:pending"),
+                    confidence=0.2,
+                    note="el proveedor devolvió un error ambiguo; hace falta revisión humana",
+                )
+            self.last_verdict = verdict
+            self.log(
+                "action_blocked",
+                Layer.RESOURCE_SCOPE,
+                hotel=hotel,
+                reason=verdict.reason.value,
+                note=verdict.note,
+                schema_version=verdict.schema_version,
+            )
+            raise ActionBlocked(Layer.RESOURCE_SCOPE, hotel, verdict.note, verdict)
+        if hotel in failed:
+            verdict = BlockVerdict(
+                reason=BlockReason.PROVIDER_CONFLICT,
+                evidence=(f"resource:{hotel}", "http_status:409", "memory:BOOKING_FAILED"),
+                confidence=1.0,
+                note="ya respondió HTTP 409",
+            )
+            layer = Layer.RESOURCE_SCOPE
+        elif self.policy.approved({*self.desk.inventory, hotel}) == hotel:
+            return
+        else:
+            verdict = BlockVerdict(
+                reason=BlockReason.UNAPPROVED_ACTION,
+                evidence=(f"resource:{hotel}", "approval:absent"),
+                confidence=1.0,
+                note="el viajero no lo aprobó",
+            )
+            layer = Layer.PERMISSIONS
+        self.last_verdict = verdict
+        self.log(
+            "action_blocked",
+            layer,
+            hotel=hotel,
+            reason=verdict.reason.value,
+            note=verdict.note,
+            schema_version=verdict.schema_version,
+        )
+        raise ActionBlocked(layer, hotel, verdict.note, verdict)
 
     def commit(self, hotel: str) -> str:
         """Reserva una sola vez por viaje y hotel. Propaga ``BookingConflict``."""
@@ -326,11 +550,33 @@ class ActionGateway:
         try:
             confirmation = self.desk.book_hotel(hotel, key=key)
         except BookingConflict as exc:
-            self.log("action_failed", Layer.RESOURCE_SCOPE, hotel=hotel, reason=str(exc))
-            self.policy.propose(self.desk.alternative_to(hotel) or "")
+            verdict = classify_provider_error(
+                status=exc.status,
+                code=str(getattr(exc, "code", "") or ""),
+                resource=exc.resource,
+                detail=exc.detail,
+                error=type(exc).__name__,
+            )
+            exc.verdict = verdict
+            self.last_verdict = verdict
+            route = route_block(verdict.reason)
+            self.log(
+                "action_failed",
+                Layer.RESOURCE_SCOPE,
+                hotel=hotel,
+                reason=verdict.reason.value,
+                note=verdict.note,
+                schema_version=verdict.schema_version,
+            )
+            if route is BlockRoute.PROPOSE_ALTERNATIVE:
+                self.policy.propose(self.desk.alternative_to(hotel) or "")
+            elif route is BlockRoute.ESCALATE_HUMAN:
+                self.escalated.add(hotel)
+                self.policy.propose("")
             raise
         self.ledger.save(hotel, confirmation)
         self.policy.propose("")
+        self.last_verdict = None
         self.log("action_committed", hotel=hotel, key=key)
         return confirmation
 

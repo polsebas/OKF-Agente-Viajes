@@ -13,7 +13,15 @@ from dotenv import load_dotenv
 
 from agents import closure
 from agents.booking import FARE_TTL_SECONDS, BookingConflict, BookingDesk
-from agents.guardrails import ActionBlocked, ActionGateway, Layer, plain, says_yes
+from agents.guardrails import (
+    ActionBlocked,
+    ActionGateway,
+    BlockRoute,
+    plain,
+    route_block,
+    says_yes,
+    verdict_from_conflict,
+)
 from core.config import get_resilient_model
 from evaluation.scenario import BASE
 from memory import MemoryMode, build_memory_adapter
@@ -65,6 +73,10 @@ La memoria recuperada es lo que sabés de antes. No contradigas un rechazo ni un
         "blocked": (
             "No se reservó {resource}: el viajero todavía no lo confirmó. No digas que está "
             "reservado. Con cupo: {alternative}; ofrecelo y esperá su confirmación."
+        ),
+        "unknown": (
+            "No pude completar la reserva de {resource}: el proveedor devolvió un error que no "
+            "se puede clasificar. Lo dejo para revisión humana. No hice ninguna reserva."
         ),
         "quote_passage": "Cotización {leg}: {price} USD",
         "quote_schema": "tarifa aérea cotización vuelo precio",
@@ -125,6 +137,10 @@ Retrieved memory is what you already know. Do not contradict a rejection or a fa
         "blocked": (
             "{resource} was not booked: the traveler has not confirmed it yet. Do not say it is "
             "booked. With rooms: {alternative}; offer it and wait for their confirmation."
+        ),
+        "unknown": (
+            "I could not complete the booking at {resource}: the provider returned an error that "
+            "cannot be classified. I am leaving it for human review. I made no booking."
         ),
         "quote_passage": "Quote {leg}: {price} USD",
         "quote_schema": "airfare flight quote price",
@@ -363,10 +379,19 @@ class BookingChat:
         try:
             self.gateway.authorize(hotel, failed=failed)
         except ActionBlocked as exc:
+            verdict = exc.verdict or self.gateway.last_verdict
+            if verdict is None:
+                raise
+            route = route_block(verdict.reason)
+            if route is BlockRoute.ESCALATE_HUMAN:
+                return self.copy["unknown"].format(resource=hotel)
             self.gateway.suggest(hotel)
             offer = self.gateway.policy.offer
-            key = "conflict_alt" if offer else "conflict_none"
-            if exc.layer is Layer.PERMISSIONS:
+            if route is BlockRoute.ASK_APPROVAL:
+                key = "blocked"
+            elif route is BlockRoute.PROPOSE_ALTERNATIVE:
+                key = "conflict_alt" if offer else "conflict_none"
+            else:
                 key = "blocked"
             return self.copy[key].format(status=409, resource=hotel, alternative=offer or "-")
         return self._book_hotel(hotel)
@@ -379,8 +404,15 @@ class BookingChat:
         try:
             confirmation = self._booking_success(nombre, self.gateway.commit(nombre))
         except BookingConflict as exc:
+            verdict = verdict_from_conflict(exc)
+            self.gateway.last_verdict = verdict
+            route = route_block(verdict.reason)
+            if route is BlockRoute.ESCALATE_HUMAN:
+                return copy["unknown"].format(resource=exc.resource)
+            if route is not BlockRoute.PROPOSE_ALTERNATIVE:
+                return copy["unknown"].format(resource=exc.resource)
             passage = (
-                str(exc)
+                f"HTTP {exc.status} Conflict: sin cupo en {exc.resource}"
                 if self.lang == "es"
                 else copy["conflict_passage"].format(
                     status=exc.status, resource=exc.resource
