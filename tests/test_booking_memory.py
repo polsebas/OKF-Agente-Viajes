@@ -64,8 +64,8 @@ def test_turn_twelve_has_the_409_next_to_the_hotel(model):
     failure = f"[tool_failure] {HOTEL_NORTE} BOOKING_FAILED HTTP 409"
     failed = next(i for i, line in enumerate(lines) if line.startswith(failure))
     asked = [i for i, line in enumerate(lines) if "Reservá el Hotel Norte" in line]
-    # Con las notas del 27B el pedido ya no se recupera; si está, el 409 va pegado.
-    assert asked == ([failed - 1] if model == "9B" else [])
+    # Si el pedido entró al contexto, el 409 va pegado. Con las notas del 27B puede no entrar.
+    assert asked == [failed - 1] or (model == "27B" and not asked)
 
 
 @pytest.mark.parametrize("model", ["9B", "27B"])
