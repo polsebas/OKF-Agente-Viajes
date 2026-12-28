@@ -23,7 +23,13 @@ from agents.booking import (
     BookingDesk,
 )
 from agents.closure import close_itinerary, expired_quote, failed_hotels
-from agents.guardrails import ActionBlocked, ActionGateway
+from agents.guardrails import (
+    ActionBlocked,
+    ActionGateway,
+    BlockRoute,
+    route_block,
+    verdict_from_conflict,
+)
 from memory.protocol import FactWrite, MemoryView
 
 _AGE_NEEDLE = "7"
@@ -212,6 +218,13 @@ class TravelPraoLoop:
         try:
             self.gateway.authorize(hotel, failed=failed)
         except ActionBlocked as exc:
+            verdict = exc.verdict or self.gateway.last_verdict
+            if verdict is not None and route_block(verdict.reason) is BlockRoute.ESCALATE_HUMAN:
+                trace.observation = (
+                    f"No pude completar la reserva de {hotel}: hace falta revisión humana. "
+                    "No hice ninguna reserva."
+                )
+                return
             trace.observation = f"No reservé {hotel}: {exc.reason}. {self.gateway.suggest(hotel)}"
             return
         self._commit(hotel, trace)
@@ -220,12 +233,19 @@ class TravelPraoLoop:
         try:
             trace.observation = self.gateway.commit(hotel)
         except BookingConflict as exc:
-            trace.observation = (
-                f"HTTP {exc.status} Conflict al reservar {exc.resource}: {exc.detail}\n"
-                f"No reintento {exc.resource}. {self.gateway.proposal()}"
-            )
-            trace.conflict_hotel = exc.resource
-            trace.conflict_text = trace.observation
+            verdict = verdict_from_conflict(exc)
+            if route_block(verdict.reason) is BlockRoute.ESCALATE_HUMAN:
+                trace.observation = (
+                    f"No pude completar la reserva de {hotel}: hace falta revisión humana. "
+                    "No hice ninguna reserva."
+                )
+            else:
+                trace.observation = (
+                    f"HTTP {exc.status} Conflict al reservar {exc.resource}: {exc.detail}\n"
+                    f"No reintento {exc.resource}. {self.gateway.proposal()}"
+                )
+                trace.conflict_hotel = exc.resource
+                trace.conflict_text = trace.observation
         trace.notes.append(trace.observation)
 
     async def _observe(self, turn, trace: TurnTrace) -> None:

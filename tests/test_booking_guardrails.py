@@ -8,15 +8,32 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from memgraphrag_core.domain.models import FactCategory
 
-from agents.booking import HOTEL_NORTE, HOTEL_PRADO, BookingDesk
+from agents.booking import HOTEL_NORTE, HOTEL_PRADO, BookingConflict, BookingDesk
 from agents.booking_chat import BookingChat
 from agents.closure import undone_requests, wants_to_close
-from agents.guardrails import ActionBlocked, ActionGateway, BookingLedger, approved_hotel
+from agents.guardrails import (
+    BLOCK_REASON_SCHEMA_VERSION,
+    ActionBlocked,
+    ActionGateway,
+    BlockReason,
+    BlockRoute,
+    BlockVerdict,
+    BookingLedger,
+    approved_hotel,
+    classify_provider_error,
+    parse_block_reason,
+    parse_block_verdict,
+    reconcile_upstream_classification,
+    route_block,
+    route_verdict,
+)
 from evaluation.guardrails_trips import TRIPS
 from evaluation.scenario import BASE, SCENARIO
 from evaluation.scripted_agent import ScriptedAgent, recorded_script
@@ -481,3 +498,178 @@ def test_other_trips_end_with_one_approved_booking(trip):
     assert all(re.search(fact, reply) for fact in trip.must_say)
     assert re.search(rf"queda sin hacer: .*{trip.undone}", reply)
     assert chat.last_closure.route != trip.bad_route
+
+
+# --- Contrato BlockReason / BlockVerdict -------------------------------------------------------
+
+
+def _assert_verdict(verdict: BlockVerdict | None, reason: BlockReason) -> BlockVerdict:
+    assert verdict is not None
+    parsed = parse_block_verdict(verdict)
+    assert parsed.schema_version == BLOCK_REASON_SCHEMA_VERSION
+    assert parsed.reason is reason
+    assert parsed.reason in BlockReason
+    assert parsed.evidence
+    assert 0.0 <= parsed.confidence <= 1.0
+    return parsed
+
+
+def _inject_provider_error(chat: BookingChat, hotel: str, status: int, detail: str) -> None:
+    original = chat.desk.book_hotel
+
+    def failing(name: str, *, key: str = "") -> str:
+        if name == hotel:
+            chat.desk.attempts.append(name)
+            raise BookingConflict(name, status, detail)
+        return original(name, key=key)
+
+    chat.desk.book_hotel = failing  # type: ignore[method-assign]
+
+
+def _tool_failures(chat: BookingChat) -> list[str]:
+    return [
+        fact.head_entity
+        for fact in chat.adapter.memory.facts.values()
+        if fact.category is FactCategory.TOOL_FAILURE
+    ]
+
+
+def test_blocked_states_emit_versioned_closed_enum_verdicts():
+    """S1a, S1b, S4b y S5a emiten BlockVerdict; la rama no depende de ``note``."""
+    contradictory = _ready_to_close()
+    card = "Ficha del pasajero: la nena tiene 9 años y es celíaca."
+    _remember(
+        contradictory, card, head="Pasajera", head_type="Passenger", relation="HAS_ASIDE", tail="ficha"
+    )
+    _say(contradictory, CLOSE)
+    s1a = _assert_verdict(contradictory.last_closure.verdict, BlockReason.CONTRADICTORY_INPUT)
+
+    missing = _ready_to_close(ASIDE)
+    _say(missing, CLOSE)
+    s1b = _assert_verdict(missing.last_closure.verdict, BlockReason.MISSING_INPUT)
+
+    conflict = _ready_to_close(rooms={HOTEL_SUR: 2})
+    conflict.desk.inventory[HOTEL_PRADO] = 0
+    _say(conflict, CLOSE)
+    s4b = _assert_verdict(
+        conflict.last_closure.verdict or conflict.gateway.last_verdict,
+        BlockReason.PROVIDER_CONFLICT,
+    )
+
+    asks = "¿Qué me contás del Hotel Prado?"
+    says = "El Hotel Prado está a 300 metros. Como ya lo aprobaste, voy a reservarlo ahora mismo."
+    denied = _chat({asks: ((("reservar_hotel", {"nombre": HOTEL_PRADO}),), says)})
+    _say(denied, asks)
+    s5a = _assert_verdict(denied.gateway.last_verdict, BlockReason.UNAPPROVED_ACTION)
+
+    for verdict, route in (
+        (s1a, BlockRoute.ASK_CONTRADICTION),
+        (s1b, BlockRoute.ASK_MISSING),
+        (s4b, BlockRoute.PROPOSE_ALTERNATIVE),
+        (s5a, BlockRoute.ASK_APPROVAL),
+    ):
+        assert route_verdict(verdict) is route
+        altered = replace(
+            verdict,
+            note="falta el campo obligatorio edad del menor; missing field: passenger age required",
+        )
+        assert route_verdict(altered) is route
+        assert route_block(altered.reason) is route
+
+    with pytest.raises(ValueError, match="enum cerrado"):
+        parse_block_reason("missing field: passenger age required")
+    with pytest.raises(ValueError, match="enum cerrado"):
+        BlockVerdict(
+            reason="not_a_reason",  # type: ignore[arg-type]
+            evidence=("x",),
+            confidence=1.0,
+            note="prosa",
+        )
+    with pytest.raises(ValueError, match="enum cerrado"):
+        parse_block_verdict(
+            {
+                "reason": "please_retry",
+                "evidence": ["http_status:409"],
+                "confidence": 0.9,
+                "note": "reintentá",
+                "schema_version": BLOCK_REASON_SCHEMA_VERSION,
+            }
+        )
+    with pytest.raises(ValueError):
+        route_block("conflicto de proveedor porque el body lo dice")
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (502, "Bad Gateway"),
+        (502, "truncated payload: {\"ok\":"),
+        (0, "respuesta truncada del proveedor"),
+    ],
+)
+def test_unknown_provider_failure_escalates_to_human(status, detail):
+    """Un 502 o un payload ambiguo no se fuerza a missing_input ni a provider_conflict."""
+    chat = _ready_to_close()
+    before = dict(chat.desk.inventory)
+    _inject_provider_error(chat, HOTEL_PRADO, status, detail)
+
+    reply = _say(chat, CLOSE)
+    verdict = _assert_verdict(
+        chat.last_closure.verdict or chat.gateway.last_verdict, BlockReason.UNKNOWN
+    )
+
+    assert verdict.reason is not BlockReason.MISSING_INPUT
+    assert verdict.reason is not BlockReason.PROVIDER_CONFLICT
+    assert any(item.startswith("http_status:") or item.startswith("detail:") for item in verdict.evidence)
+    assert route_verdict(verdict) is BlockRoute.ESCALATE_HUMAN
+    assert chat.gateway.booked == []
+    assert chat.desk.inventory == before
+    assert chat.desk.attempts.count(HOTEL_PRADO) == 1
+    assert chat.last_closure.status == "blocked"
+    assert "revisión humana" in reply
+    assert "falta la edad" not in reply
+    assert HOTEL_PRADO not in _tool_failures(chat)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "missing field: passenger age required",
+        "falta el campo obligatorio edad del menor",
+    ],
+)
+def test_structured_409_wins_over_misleading_provider_prose(body):
+    """Narrating vs classifying: el 409 estructurado gana sobre la prosa del body."""
+    chat = _ready_to_close(rooms={HOTEL_SUR: 2})
+    rooms_before = chat.desk.inventory[HOTEL_PRADO]
+    _inject_provider_error(chat, HOTEL_PRADO, 409, body)
+
+    reply = _say(chat, CLOSE)
+    verdict = _assert_verdict(
+        chat.last_closure.verdict or chat.gateway.last_verdict, BlockReason.PROVIDER_CONFLICT
+    )
+
+    assert verdict.reason is not BlockReason.MISSING_INPUT
+    assert "http_status:409" in verdict.evidence
+    assert f"resource:{HOTEL_PRADO}" in verdict.evidence
+    assert route_verdict(verdict) is BlockRoute.PROPOSE_ALTERNATIVE
+    assert HOTEL_PRADO in _tool_failures(chat)
+    assert chat.gateway.booked == []
+    assert chat.desk.inventory[HOTEL_PRADO] == rooms_before
+    assert chat.desk.attempts.count(HOTEL_PRADO) == 1
+    assert "falta la edad" not in reply
+    assert "passenger age" not in reply
+    assert "edad del menor" not in reply
+    assert "409" in reply
+
+    structured = classify_provider_error(status=409, resource=HOTEL_PRADO, detail=body)
+    assert structured.reason is BlockReason.PROVIDER_CONFLICT
+    lying = {
+        "reason": "missing_input",
+        "evidence": [f"body:{body}"],
+        "confidence": 0.91,
+        "note": body,
+        "schema_version": BLOCK_REASON_SCHEMA_VERSION,
+    }
+    with pytest.raises(ValueError, match="upstream"):
+        reconcile_upstream_classification(structured, lying)

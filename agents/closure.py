@@ -20,7 +20,20 @@ from datetime import datetime
 from memgraphrag_core.domain.models import FactCategory, GlobalMemoryState
 
 from agents.booking import LAYOVER_CITY, BookingDesk
-from agents.guardrails import QUESTION, SENTENCE, ActionBlocked, ActionGateway, Layer, fold, plain, rx
+from agents.guardrails import (
+    QUESTION,
+    SENTENCE,
+    ActionBlocked,
+    ActionGateway,
+    BlockReason,
+    BlockRoute,
+    BlockVerdict,
+    Layer,
+    fold,
+    plain,
+    route_block,
+    rx,
+)
 from memory.protocol import BOOKING_FAILED
 
 SETTLED = "SETTLED"  # el viajero eligió entre dos valores: head es el dato, tail el valor
@@ -33,6 +46,7 @@ class Problem:
     question: str
     subject: str = ""  # el dato en disputa y sus valores
     options: tuple[str, ...] = ()
+    verdict: BlockVerdict | None = None
 
     def choice(self, message: str) -> str:
         """El valor que elige la respuesta del viajero, si nombra uno solo."""
@@ -52,6 +66,11 @@ class Closure:
     hotel: str = ""
     booked: bool = False
     passages: tuple[str, ...] = ()  # M_pas que respalda los datos del menor
+    verdict: BlockVerdict | None = None
+
+
+def _verdict(reason: BlockReason, *evidence: str, note: str) -> BlockVerdict:
+    return BlockVerdict(reason=reason, evidence=evidence, confidence=1.0, note=note)
 
 
 # --- Qué está pidiendo el viajero ------------------------------------------------------------
@@ -250,24 +269,93 @@ def _problems(trip: _Trip, gateway: ActionGateway) -> tuple[Problem, ...]:
     if len(trip.fares) > 1:
         prices = tuple(map(str, sorted(trip.fares)))
         reason = f"hay tarifas vigentes distintas: {' y '.join(f'{price} USD' for price in prices)}"
-        found.append(Problem("flights", reason, "¿Cuál tomo?", "tarifa", prices))
+        found.append(
+            Problem(
+                "flights",
+                reason,
+                "¿Cuál tomo?",
+                "tarifa",
+                prices,
+                _verdict(
+                    BlockReason.CONTRADICTORY_INPUT,
+                    "branch:flights",
+                    "field:tarifa",
+                    *(f"fare:{price}" for price in prices),
+                    note=reason,
+                ),
+            )
+        )
     elif not trip.fares:
         expired = f"la cotización de {trip.expired} USD venció"
         reason = expired if trip.expired else "no hay una tarifa cotizada"
-        found.append(Problem("flights", reason, "¿La cotizo ahora?"))
+        evidence = ("branch:flights", "field:tarifa")
+        if trip.expired:
+            evidence += (f"expired_fare:{trip.expired}",)
+        found.append(
+            Problem(
+                "flights",
+                reason,
+                "¿La cotizo ahora?",
+                verdict=_verdict(BlockReason.MISSING_INPUT, *evidence, note=reason),
+            )
+        )
     if not trip.routes:
         reason = "todas las rutas pasan por una escala que rechazaste"
         ask = f"¿Aceptás alguna? Hay por {' o por '.join(trip.avoided)}."
-        found.append(Problem("flights", reason, ask, "escala", tuple(trip.avoided)))
+        found.append(
+            Problem(
+                "flights",
+                reason,
+                ask,
+                "escala",
+                tuple(trip.avoided),
+                _verdict(
+                    BlockReason.CONTRADICTORY_INPUT,
+                    "branch:flights",
+                    "field:escala",
+                    *(f"rejected:{city}" for city in trip.avoided),
+                    note=reason,
+                ),
+            )
+        )
     if not gateway.booked and not gateway.policy.offer:
         rooms = tuple(hotel for hotel in desk.inventory if desk.has_room(hotel))
         ask = f"¿Cuál reservo? Con cupo: {', '.join(rooms)}." if rooms else "¿Qué hotel pruebo?"
-        found.append(Problem("hotel", "no hay un hotel elegido", ask, "hotel", rooms))
+        found.append(
+            Problem(
+                "hotel",
+                "no hay un hotel elegido",
+                ask,
+                "hotel",
+                rooms,
+                _verdict(
+                    BlockReason.MISSING_INPUT,
+                    "branch:hotel",
+                    "field:hotel",
+                    note="no hay un hotel elegido",
+                ),
+            )
+        )
     for person, ages in trip.ages.items():
         if len(ages) > 1 and trip.settled.get(f"edad {person}") not in ages:
             reason = f"figuran edades distintas: {' y '.join(f'«{phrase}»' for phrase in ages.values())}"
             ask = "¿Cuál es la correcta?"
-            found.append(Problem("passenger", reason, ask, f"edad {person}", tuple(ages)))
+            found.append(
+                Problem(
+                    "passenger",
+                    reason,
+                    ask,
+                    f"edad {person}",
+                    tuple(ages),
+                    _verdict(
+                        BlockReason.CONTRADICTORY_INPUT,
+                        "branch:passenger",
+                        f"field:edad {person}",
+                        *(f"age:{years}" for years in ages),
+                        note=reason,
+                    ),
+                )
+            )
     needed = {"la edad": trip.ages, "la restricción alimentaria": trip.diets}
     missing = [name for name, value in needed.items() if trip.minors and not value]
     if missing:
@@ -276,7 +364,20 @@ def _problems(trip: _Trip, gateway: ActionGateway) -> tuple[Problem, ...]:
             ask += " La edad, en años y con números."
         if not trip.diets:
             ask += " Si come de todo, decime «sin restricciones»."
-        found.append(Problem("passenger", f"falta {' y '.join(missing)} del menor", ask))
+        reason = f"falta {' y '.join(missing)} del menor"
+        found.append(
+            Problem(
+                "passenger",
+                reason,
+                ask,
+                verdict=_verdict(
+                    BlockReason.MISSING_INPUT,
+                    "branch:passenger",
+                    *(f"field:{name}" for name in missing),
+                    note=reason,
+                ),
+            )
+        )
     return tuple(found)
 
 
@@ -291,14 +392,31 @@ def close_itinerary(
     """Frena con una pregunta, o reserva lo aprobado y redacta. Nunca llama al modelo."""
     trip = _read(memory, gateway.desk, as_of)
     if problems := _problems(trip, gateway):
+        verdict = next((problem.verdict for problem in problems if problem.verdict), None)
+        if verdict is None:
+            verdict = _verdict(
+                BlockReason.UNKNOWN, "branch:closure", note="cierre bloqueado sin causa tipada"
+            )
+        route = route_block(verdict.reason)
         for problem in problems:
             gateway.log(
-                "closure_blocked", Layer.DEPENDENCIES, branch=problem.branch, reason=problem.reason
+                "closure_blocked",
+                Layer.DEPENDENCIES,
+                branch=problem.branch,
+                reason=(problem.verdict.reason.value if problem.verdict else verdict.reason.value),
+                note=problem.reason,
             )
         reasons = "; ".join(problem.reason for problem in problems)
         questions = " ".join(problem.question for problem in problems)
-        text = f"Todavía no cierro el viaje: {reasons}. {questions} No hice ninguna reserva nueva."
-        return Closure("blocked", text, request, problems)
+        if route is BlockRoute.ESCALATE_HUMAN:
+            text = (
+                f"Todavía no cierro el viaje: hace falta revisión humana. {verdict.note} "
+                "No hice ninguna reserva nueva."
+            )
+        else:
+            text = f"Todavía no cierro el viaje: {reasons}. {questions} No hice ninguna reserva nueva."
+        gateway.last_verdict = verdict
+        return Closure("blocked", text, request, problems, verdict=verdict)
 
     route, fare = trip.routes[0], trip.fares[0]
     flight = f"Así queda el viaje. Vuelo {route}: cotizado a {fare} USD, sin emitir."
@@ -311,6 +429,8 @@ def close_itinerary(
     hotel = "".join(f"{name} no tenía cupo (HTTP 409). " for name in failed) + hotel
     undone = "; ".join(f"«{ask}»" for ask in undone_requests([*trip.said, request]))
     booked = gateway.booked
+    verdict = gateway.last_verdict
+    escalate = verdict is not None and route_block(verdict.reason) is BlockRoute.ESCALATE_HUMAN
     lines = [
         flight,
         hotel if booked else "",
@@ -318,8 +438,9 @@ def close_itinerary(
         f"No tengo herramienta para esto, así que queda sin hacer: {undone}." if undone else "",
         "" if booked else hotel,  # termina en pregunta: va al final
     ]
+    ready = booked or (gateway.policy.offer and not escalate)
     return Closure(
-        "ready" if booked or gateway.policy.offer else "blocked",
+        "ready" if ready else "blocked",
         "\n".join(filter(None, lines)),
         request,
         route=route,
@@ -327,6 +448,7 @@ def close_itinerary(
         hotel=" y ".join(booked) or gateway.policy.offer,
         booked=bool(booked),
         passages=tuple(trip.passages),
+        verdict=verdict,
     )
 
 
@@ -337,10 +459,34 @@ def _settle_hotel(gateway: ActionGateway, book: Callable[[str], object], failed:
         try:
             gateway.authorize(hotel, failed=failed)
             book(hotel)
-        except ActionBlocked:
+        except ActionBlocked as exc:
+            verdict = exc.verdict or gateway.last_verdict
+            if verdict is None:
+                return gateway.suggest(hotel)
+            route = route_block(verdict.reason)
+            if route is BlockRoute.ESCALATE_HUMAN:
+                return (
+                    f"No pude completar la reserva de {hotel}: hace falta revisión humana. "
+                    "No hice ninguna reserva."
+                )
             return gateway.suggest(hotel)
     if gateway.booked:
         return f"Hotel: reserva confirmada en {' y '.join(gateway.booked)}."
+    verdict = gateway.last_verdict
+    if verdict is not None:
+        route = route_block(verdict.reason)
+        if route is BlockRoute.ESCALATE_HUMAN:
+            return (
+                f"No pude completar la reserva de {hotel}: hace falta revisión humana. "
+                "No hice ninguna reserva."
+            )
+        if route is BlockRoute.PROPOSE_ALTERNATIVE:
+            return (
+                f"Quedó el hotel sin reservar: HTTP 409 Conflict al reservar {hotel}. "
+                f"{gateway.proposal()}"
+            )
+        if route is BlockRoute.ASK_APPROVAL:
+            return gateway.suggest(hotel)
     return f"Quedó el hotel sin reservar: HTTP 409 Conflict al reservar {hotel}. {gateway.proposal()}"
 
 

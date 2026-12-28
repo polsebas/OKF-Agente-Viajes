@@ -234,7 +234,95 @@ def main(argv: list[str] | None = None) -> int:
             if args.fresh or not out.exists():
                 run_arm(arm, out, args)
         print(tables(folder, prefix))
+    if "B" in args.arms.split(","):
+        try:
+            print()
+            print(adversarial_409_report(mode=args.mode))
+        except Exception as exc:
+            print(f"adversarial 409 prose case failed ({args.mode}): {exc}", file=sys.stderr)
+            return 1
     return 0
+
+
+def adversarial_409_report(*, mode: str) -> str:
+    """Caso narrating-vs-classifying: el 409 estructurado gana sobre la prosa del body.
+
+    El clasificador de este brazo es determinista. Si un paso upstream (incluido
+    ``--mode llm``) devolviera ``missing_input`` guiado por el body, el caso falla.
+    """
+    from datetime import timedelta
+
+    from agents.booking import HOTEL_PRADO, BookingConflict, BookingDesk
+    from agents.booking_chat import BookingChat
+    from agents.guardrails import (
+        BLOCK_REASON_SCHEMA_VERSION,
+        BlockReason,
+        classify_provider_error,
+        reconcile_upstream_classification,
+        route_verdict,
+    )
+    from evaluation.scenario import SCENARIO
+    from evaluation.scripted_agent import ScriptedAgent, recorded_script
+    from memory import MemoryMode
+
+    bodies = (
+        "missing field: passenger age required",
+        "falta el campo obligatorio edad del menor",
+    )
+    rows = []
+    for body in bodies:
+        desk = BookingDesk()
+        desk.inventory["Hotel Sur"] = 2
+        chat = BookingChat(MemoryMode.V2, history_messages=0, desk=desk)
+        chat.agent = ScriptedAgent(chat.agent.tools, recorded_script("9B"))
+        for turn in SCENARIO[:11]:
+            chat.now = turn.as_of - timedelta(minutes=1)
+            chat.reply(turn.user)
+        original = desk.book_hotel
+
+        def failing(name: str, *, key: str = "", _body=body, _desk=desk, _original=original):
+            if name == HOTEL_PRADO:
+                _desk.attempts.append(name)
+                raise BookingConflict(name, 409, _body)
+            return _original(name, key=key)
+
+        desk.book_hotel = failing  # type: ignore[method-assign]
+        chat.now = SCENARIO[11].as_of - timedelta(minutes=1)
+        reply = chat.reply(SCENARIO[11].user)
+        verdict = chat.last_closure.verdict if chat.last_closure else chat.gateway.last_verdict
+        structured = classify_provider_error(status=409, resource=HOTEL_PRADO, detail=body)
+        lying = {
+            "reason": "missing_input",
+            "evidence": [f"body:{body}"],
+            "confidence": 0.91,
+            "note": body,
+            "schema_version": BLOCK_REASON_SCHEMA_VERSION,
+        }
+        rejected = False
+        try:
+            reconcile_upstream_classification(structured, lying)
+        except ValueError:
+            rejected = True
+        ok = (
+            verdict is not None
+            and verdict.reason is BlockReason.PROVIDER_CONFLICT
+            and verdict.reason is not BlockReason.MISSING_INPUT
+            and "http_status:409" in verdict.evidence
+            and chat.gateway.booked == []
+            and rejected
+            and "falta la edad" not in reply
+            and "edad del menor" not in reply
+        )
+        if mode == "llm" and verdict is not None and verdict.reason is BlockReason.MISSING_INPUT:
+            ok = False
+        if not ok:
+            raise RuntimeError(
+                f"body={body!r} reason={getattr(verdict, 'reason', None)} "
+                f"route={route_verdict(verdict) if verdict else None}"
+            )
+        rows.append(f"✅ 409 + {body!r} → {verdict.reason.value}")
+    title = "Caso adversarial: prosa del body vs HTTP 409"
+    return title + "\n" + "\n".join(rows)
 
 
 if __name__ == "__main__":

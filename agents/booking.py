@@ -10,10 +10,11 @@ from datetime import datetime, timedelta
 
 
 class BookingConflict(Exception):
-    def __init__(self, resource: str, status: int, detail: str) -> None:
+    def __init__(self, resource: str, status: int, detail: str, *, code: str = "") -> None:
         self.resource = resource
         self.status = status
         self.detail = detail
+        self.code = code
         super().__init__(f"HTTP {status} {detail}")
 
 
