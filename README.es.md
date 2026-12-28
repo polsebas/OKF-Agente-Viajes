@@ -25,6 +25,8 @@ Nota honesta sobre `qwen3.5:9b` ([`live_run_en_9b.json`](evaluation/evidence/liv
 
 La corrida live original en español, también con `qwen3.5:9b`, está en [evaluation/RESULTS.md](evaluation/RESULTS.md) y [evaluation/evidence/side_by_side_es.md](evaluation/evidence/side_by_side_es.md). Ahí Flat confirmó 890 y V2 recotizó 1120.
 
+Las corridas enlazadas arriba midieron memoria sola. Una corrida nueva de `evaluation.live_evidence` mide memoria más el gateway de permisos, y el cierre por código opera solo en V2 en castellano, así que esos números históricos no son baseline de la corrida nueva.
+
 ---
 
 ## Archivos de evidencia

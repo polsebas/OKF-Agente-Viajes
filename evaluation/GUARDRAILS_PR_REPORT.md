@@ -1,6 +1,6 @@
 # Guardrails de reserva y cierre por código
 
-Rama `feat/booking-guardrails-and-code-closure`, desde `ef18e63` (Paso 0). Medido el 27/12/2026 con Ollama local, en CPU.
+Rama `feat/booking-guardrails-and-code-closure`, desde `679d6f0` (Paso 0). Medido el 27/12/2026 con Ollama local, en CPU.
 
 En los 12 turnos, los dos modelos terminan con **una sola reserva, aprobada**, y un cierre sin errores. En los casos críticos, el banco determinista pasa de 4/11 a **11/11** y el 9B de 2/8 a **8/8**. En los viajes fuera del guion, el 9B pasa de 0 a **5 de 6** corridas sin errores. La sexta no reservó: pidió una confirmación más.
 

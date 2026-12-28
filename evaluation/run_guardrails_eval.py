@@ -5,7 +5,7 @@
     python -m evaluation.run_guardrails_eval --mode llm --model qwen3.8:27b --blocks 1
     python -m evaluation.run_guardrails_eval --tables        # solo rearma las tablas con LLM
 
-Cada brazo corre en un proceso aparte con su propio código. A es ``ef18e63`` y M el commit
+Cada brazo corre en un proceso aparte con su propio código. A es ``679d6f0`` y M el commit
 de memoria, los dos sacados de git; B es el árbol de trabajo. Las transcripciones con LLM
 quedan en ``evaluation/evidence/guardrails``, selladas con la revisión que las produjo: un
 brazo ya medido se reutiliza, salvo con ``--fresh``. El modo determinista no guarda nada.
@@ -30,9 +30,9 @@ from evaluation.guardrails_trips import TRIPS
 ROOT = Path(__file__).resolve().parent.parent
 WORKER = ROOT / "evaluation" / "guardrails_worker.py"
 EVIDENCE = ROOT / "evaluation" / "evidence" / "guardrails"
-BASELINE = "ef18e63"
+BASELINE = "679d6f0"
 MEMORY_COMMIT = "fix(memory): persist confirmed bookings"
-ARMS = {"A": "A: ef18e63", "M": "Commit 1", "B": "Commits 1+2"}
+ARMS = {"A": "A: 679d6f0", "M": "Commit 1", "B": "Commits 1+2"}
 FARES = (890, 1120)
 
 Run = dict[str, Any]

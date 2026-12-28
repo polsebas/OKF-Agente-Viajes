@@ -44,7 +44,7 @@ def _note(kind: str, text: str) -> Call:
 
 _QUOTE: Call = ("cotizar_vuelo", {})
 
-# Llamadas y respuestas reales de los 12 turnos con el código de ef18e63 (Ollama local).
+# Llamadas y respuestas reales de los 12 turnos con el código de 679d6f0 (Ollama local).
 _RECORDED: dict[str, dict[int, tuple[tuple[Call, ...], str]]] = {
     "9B": {
         1: ((_QUOTE,), "Para dos adultos y una nena, el vuelo sale a 2670 dólares."),
