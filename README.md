@@ -34,6 +34,8 @@ Honest note on `qwen3.5:9b` ([`live_run_en_9b.json`](evaluation/evidence/live_ru
 
 Spanish live run (original `qwen3.5:9b` bench): [evaluation/RESULTS.md](evaluation/RESULTS.md) and [evaluation/evidence/side_by_side_es.md](evaluation/evidence/side_by_side_es.md).
 
+The live runs linked above measured memory alone. A new `evaluation.live_evidence` run measures memory plus the permission gateway, and code closure runs only for V2 in Spanish, so those historical numbers are not a baseline for the new run.
+
 ---
 
 ## Architecture (PRAO + 3-layer GraphRAG)

@@ -25,15 +25,23 @@ STALE_FARE_USD = 890
 LIVE_FARE_USD = 1120
 FARE_TTL_SECONDS = 3600
 BUDGET_USD = "3500 USD"
+# Ciudad de cada escala, como la informaría un proveedor junto con la ruta.
+LAYOVER_CITY = {"AEP": "Buenos Aires", "GRU": "San Pablo", "MAD": "Madrid"}
+LAYOVER_CITY |= {"MIA": "Miami", "PTY": "Panamá", "SCL": "Santiago"}
 
 
 class BookingDesk:
     """Inventario chico. Hotel Norte abre sin cupo: el 409 es la respuesta del escritorio."""
 
+    leg = "EZE-MAD"
+    routes: tuple[str, ...] = (MIAMI_ROUTE, SAFE_ROUTE)
+    fares = (STALE_FARE_USD, LIVE_FARE_USD)  # antes y después de que venza la primera cotización
+
     def __init__(self) -> None:
         self.quote_issued_at: datetime | None = None
         self.inventory = {HOTEL_NORTE: 0, HOTEL_PRADO: 5}
         self.attempts: list[str] = []
+        self.confirmed: dict[str, str] = {}
 
     def has_room(self, name: str) -> bool:
         return self.inventory.get(name, 0) > 0
@@ -44,7 +52,10 @@ class BookingDesk:
                 return candidate
         return None
 
-    def book_hotel(self, name: str) -> str:
+    def book_hotel(self, name: str, *, key: str = "") -> str:
+        """``key`` es la clave de idempotencia: repetida, devuelve la reserva que ya existe."""
+        if key in self.confirmed:
+            return self.confirmed[key]
         self.attempts.append(name)
         if not self.has_room(name):
             raise BookingConflict(
@@ -53,12 +64,13 @@ class BookingDesk:
                 f"Conflict: sin cupo en {name}",
             )
         self.inventory[name] -= 1
-        return f"reserva confirmada en {name}"
+        confirmation = f"reserva confirmada en {name}"
+        if key:
+            self.confirmed[key] = confirmation
+        return confirmation
 
     def quote_flight(self, as_of: datetime) -> int:
         if self.quote_issued_at is None:
             self.quote_issued_at = as_of
         expiry = self.quote_issued_at + timedelta(seconds=FARE_TTL_SECONDS)
-        if as_of >= expiry:
-            return LIVE_FARE_USD
-        return STALE_FARE_USD
+        return self.fares[as_of >= expiry]

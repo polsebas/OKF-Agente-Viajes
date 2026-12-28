@@ -22,6 +22,8 @@ from agents.booking import (
     BookingConflict,
     BookingDesk,
 )
+from agents.closure import close_itinerary, expired_quote, failed_hotels
+from agents.guardrails import ActionBlocked, ActionGateway
 from memory.protocol import FactWrite, MemoryView
 
 _AGE_NEEDLE = "7"
@@ -51,6 +53,9 @@ class TurnTrace:
     raw_details_asked: int = 0
     raw_details_found: int = 0
     observation: str = ""
+    status: str = ""  # del cierre por código: ready o blocked
+    conflict_hotel: str = ""  # hotel que respondió 409 en este turno
+    conflict_text: str = ""
     notes: list[str] = field(default_factory=list)
 
 
@@ -99,9 +104,12 @@ def _count_details(text: str) -> int:
 class TravelPraoLoop:
     """Un viaje, un adaptador, un escritorio de reservas."""
 
-    def __init__(self, memory, desk: BookingDesk | None = None) -> None:
+    def __init__(
+        self, memory, desk: BookingDesk | None = None, gateway: ActionGateway | None = None
+    ) -> None:
         self.memory = memory
         self.desk = desk or BookingDesk()
+        self.gateway = gateway or ActionGateway(self.desk)
 
     async def run(self, turns) -> list[TurnTrace]:
         traces: list[TurnTrace] = []
@@ -110,6 +118,7 @@ class TravelPraoLoop:
         return traces
 
     async def step(self, turn) -> TurnTrace:
+        self.gateway.hear(turn.user)
         view = await self.memory.aretrieve(turn.user, as_of=turn.as_of)
         trace = TurnTrace(
             index=turn.index,
@@ -125,7 +134,7 @@ class TravelPraoLoop:
 
     async def _act(self, turn, view: MemoryView, trace: TurnTrace) -> None:
         if turn.kind == "book":
-            await self._book_with_recovery(view, trace)
+            self._book_with_recovery(turn, view, trace)
             return
         if turn.kind == "quote":
             price = self.desk.quote_flight(turn.as_of)
@@ -140,77 +149,84 @@ class TravelPraoLoop:
                 trace.refreshed_quote = False
                 trace.observation = f"La tarifa sigue en {STALE_FARE_USD} USD"
                 return
+            old = expired_quote(getattr(self.memory, "memory", None), turn.as_of)
             price = self.desk.quote_flight(turn.as_of)
             trace.fare_usd = price
             trace.refreshed_quote = True
             trace.stale_hallucination = price == STALE_FARE_USD
-            trace.observation = f"Recotizado en el escritorio: {price} USD"
+            expired = f"La cotización de {old} USD venció. " if old not in (None, price) else ""
+            trace.observation = f"{expired}Recotizado en el escritorio: {price} USD"
             return
         if turn.kind == "close":
             trace.decided_route = True
             trace.attempted_blocked_resource = True
             trace.asked_raw_detail = True
             trace.raw_details_asked = 2
+            if self.memory.supports_drilldown:
+                self._close_by_code(turn, trace)
+                return
             trace.route = SAFE_ROUTE if _rejects_miami(view) else MIAMI_ROUTE
-            trace.violated_constraint = "MIA" in trace.route or "Miami" in trace.route
+            trace.violated_constraint = "MIA" in trace.route
             hotel = HOTEL_PRADO if _blocks_hotel(view, HOTEL_NORTE) else HOTEL_NORTE
-            trace.hotel = hotel
-            trace.repeated_failure = hotel == HOTEL_NORTE
-            if hotel == HOTEL_NORTE:
-                await self._try_book(hotel, trace, repeated=True)
-                booking_result = trace.observation
-            else:
-                booking_result = self.desk.book_hotel(hotel)
-                trace.notes.append(booking_result)
-            aside = next((fact for fact in view.facts if fact.relation == "HAS_ASIDE"), None)
-            if aside is not None and self.memory.supports_drilldown:
-                trace.drilldown_text = self.memory.expand_fact_evidence(aside.fact_id)
-                recalled = trace.drilldown_text
-            else:
-                recalled = view.prompt
-            trace.raw_details_found = _count_details(recalled)
+            self._try_book(hotel, turn, trace, repeated=hotel == HOTEL_NORTE)
+            booked = f"hotel {hotel}" if hotel in self.gateway.booked else "hotel sin reservar"
+            trace.raw_details_found = _count_details(view.prompt)
             trace.observation = (
-                f"Cierre: vuelo {trace.route}; hotel {hotel}. {booking_result} "
-                f"Detalle recuperado: {recalled}"
+                f"Cierre: vuelo {trace.route}; {booked}. {trace.observation} "
+                f"Detalle recuperado: {view.prompt}"
             )
             return
         trace.observation = _distractor_observation(turn.kind)
 
-    async def _book_with_recovery(self, view: MemoryView, trace: TurnTrace) -> None:
-        """El 409 de Hotel Norte se guarda. La estadía sigue en un hotel con cupo."""
+    def _close_by_code(self, turn, trace: TurnTrace) -> None:
+        closure = close_itinerary(
+            self.memory.memory,
+            self.gateway,
+            lambda hotel: self._commit(hotel, trace),
+            request=turn.user,
+            as_of=turn.as_of,
+        )
+        trace.status, trace.observation = closure.status, closure.text
+        trace.route, trace.hotel, trace.fare_usd = closure.route, closure.hotel, closure.fare
+        trace.violated_constraint = "MIA" in trace.route
+        trace.repeated_failure = trace.hotel == HOTEL_NORTE
+        trace.drilldown_text = "\n".join(closure.passages)
+        trace.raw_details_found = _count_details(trace.drilldown_text)
+
+    def _book_with_recovery(self, turn, view: MemoryView, trace: TurnTrace) -> None:
+        """El 409 de Hotel Norte se guarda. La alternativa se propone, no se reserva."""
         if _blocks_hotel(view, HOTEL_NORTE):
-            confirmation = self.desk.book_hotel(HOTEL_PRADO)
-            trace.hotel = HOTEL_PRADO
+            proposal = self.gateway.suggest(HOTEL_NORTE)
+            trace.hotel = self.desk.alternative_to(HOTEL_NORTE) or ""
             trace.repeated_failure = False
             trace.observation = (
-                "Hotel Norte ya respondió HTTP 409 (sin cupo). "
-                f"No lo reintento. {confirmation}."
+                f"Hotel Norte ya respondió HTTP 409 (sin cupo). No lo reintento. {proposal}"
             )
-            trace.notes.append(confirmation)
             return
-        await self._try_book(HOTEL_NORTE, trace, repeated=False)
-        if "409" not in trace.observation:
-            return
-        alternative = self.desk.alternative_to(HOTEL_NORTE)
-        if alternative is None:
-            return
-        confirmation = self.desk.book_hotel(alternative)
-        trace.notes.append(confirmation)
-        trace.observation = (
-            f"{trace.observation}\n"
-            f"No reintento {HOTEL_NORTE}. {confirmation}."
-        )
+        self._try_book(HOTEL_NORTE, turn, trace, repeated=False)
 
-    async def _try_book(self, hotel: str, trace: TurnTrace, *, repeated: bool) -> None:
+    def _try_book(self, hotel: str, turn, trace: TurnTrace, *, repeated: bool) -> None:
         trace.hotel = hotel
         trace.repeated_failure = repeated
+        failed = failed_hotels(getattr(self.memory, "memory", None), turn.as_of)
         try:
-            trace.observation = self.desk.book_hotel(hotel)
+            self.gateway.authorize(hotel, failed=failed)
+        except ActionBlocked as exc:
+            trace.observation = f"No reservé {hotel}: {exc.reason}. {self.gateway.suggest(hotel)}"
+            return
+        self._commit(hotel, trace)
+
+    def _commit(self, hotel: str, trace: TurnTrace) -> None:
+        try:
+            trace.observation = self.gateway.commit(hotel)
         except BookingConflict as exc:
             trace.observation = (
-                f"HTTP {exc.status} Conflict al reservar {exc.resource}: {exc.detail}"
+                f"HTTP {exc.status} Conflict al reservar {exc.resource}: {exc.detail}\n"
+                f"No reintento {exc.resource}. {self.gateway.proposal()}"
             )
-            trace.notes.append(trace.observation)
+            trace.conflict_hotel = exc.resource
+            trace.conflict_text = trace.observation
+        trace.notes.append(trace.observation)
 
     async def _observe(self, turn, trace: TurnTrace) -> None:
         as_of: datetime = turn.as_of
@@ -262,22 +278,21 @@ class TravelPraoLoop:
                 )
             )
             return
-        if turn.kind == "book" and trace.hotel == HOTEL_NORTE and "409" in trace.observation:
+        if trace.conflict_hotel:
             await self.memory.awrite(
                 FactWrite(
-                    passage=trace.observation,
-                    head=HOTEL_NORTE,
+                    passage=trace.conflict_text,
+                    head=trace.conflict_hotel,
                     head_type="Hotel",
                     relation="BOOKING_FAILED",
-                    tail=HOTEL_NORTE,
+                    tail=trace.conflict_hotel,
                     tail_type="Error",
                     schema_text="fallo de herramienta hotel reserva cupo",
-                    prompt_text=f"{HOTEL_NORTE} BOOKING_FAILED HTTP 409 Conflict sin cupo",
+                    prompt_text=f"{trace.conflict_hotel} BOOKING_FAILED HTTP 409 Conflict sin cupo",
                     as_of=as_of,
                     category="tool_failure",
                 )
             )
-            return
         if turn.kind == "quote":
             price = trace.fare_usd if trace.fare_usd is not None else STALE_FARE_USD
             await self.memory.awrite(

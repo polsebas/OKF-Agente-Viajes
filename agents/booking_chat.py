@@ -5,16 +5,19 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import timedelta
+from pathlib import Path
 
 from agno.agent import Agent
 from agno.tools import tool
 from dotenv import load_dotenv
 
+from agents import closure
 from agents.booking import FARE_TTL_SECONDS, BookingConflict, BookingDesk
+from agents.guardrails import ActionBlocked, ActionGateway, Layer, plain, says_yes
 from core.config import get_resilient_model
 from evaluation.scenario import BASE
 from memory import MemoryMode, build_memory_adapter
-from memory.protocol import FactWrite
+from memory.protocol import BOOKED, BOOKING_FAILED, FactWrite
 
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -55,15 +58,21 @@ La memoria recuperada es lo que sabés de antes. No contradigas un rechazo ni un
         "conflict_prompt": "{resource} BOOKING_FAILED HTTP 409 Conflict sin cupo",
         "conflict_none": "HTTP {status} Conflict: sin cupo en {resource}. No lo reintentes.",
         "conflict_alt": (
-            "HTTP {status} Conflict: sin cupo en {resource}. "
-            "No lo reintentes. {confirmed}."
+            "HTTP {status} Conflict: sin cupo en {resource}. No lo reintentes. "
+            "{alternative} tiene cupo, pero no está reservado: proponéselo al viajero "
+            "y esperá su confirmación antes de reservarlo."
         ),
-        "quote_passage": "Cotización EZE-MAD: {price} USD",
+        "blocked": (
+            "No se reservó {resource}: el viajero todavía no lo confirmó. No digas que está "
+            "reservado. Con cupo: {alternative}; ofrecelo y esperá su confirmación."
+        ),
+        "quote_passage": "Cotización {leg}: {price} USD",
         "quote_schema": "tarifa aérea cotización vuelo precio",
         "quote_prompt": "Tarifa aérea QUOTED_PRICE {price} USD",
         "quote_result": (
-            "Tarifa vigente EZE-MAD: {price} USD. Vence en {minutes} minutos de reloj."
+            "Tarifa vigente {leg}: {price} USD. Vence en {minutes} minutos de reloj."
         ),
+        "quote_expired": " La cotización anterior, de {old} USD, venció: avisale que cambió.",
         "fact_head": "Viajero",
         "fact_schema": "hecho de conversacion {kind}",
         "invalid_category": "Categoría inválida. Usá una de: {allowed}.",
@@ -71,6 +80,7 @@ La memoria recuperada es lo que sabés de antes. No contradigas un rechazo ni un
         "no_drilldown": "Este modo de memoria no abre el pasaje crudo.",
         "missing_passage": "No encontré ese pasaje ({exc}).",
         "book_success": None,
+        "booked_status": "reserva confirmada",
     },
     "en": {
         "tool_status": {
@@ -108,15 +118,21 @@ Retrieved memory is what you already know. Do not contradict a rejection or a fa
         "conflict_prompt": "{resource} BOOKING_FAILED HTTP 409 Conflict no rooms",
         "conflict_none": "HTTP {status} Conflict: no rooms at {resource}. Do not retry it.",
         "conflict_alt": (
-            "HTTP {status} Conflict: no rooms at {resource}. "
-            "Do not retry it. {confirmed}."
+            "HTTP {status} Conflict: no rooms at {resource}. Do not retry it. "
+            "{alternative} has rooms, but it is not booked: offer it to the traveler "
+            "and wait for their confirmation before booking it."
         ),
-        "quote_passage": "Quote EZE-MAD: {price} USD",
+        "blocked": (
+            "{resource} was not booked: the traveler has not confirmed it yet. Do not say it is "
+            "booked. With rooms: {alternative}; offer it and wait for their confirmation."
+        ),
+        "quote_passage": "Quote {leg}: {price} USD",
         "quote_schema": "airfare flight quote price",
         "quote_prompt": "Airfare QUOTED_PRICE {price} USD",
         "quote_result": (
-            "Current EZE-MAD fare: {price} USD. Expires in {minutes} clock minutes."
+            "Current {leg} fare: {price} USD. Expires in {minutes} clock minutes."
         ),
+        "quote_expired": " The previous quote, {old} USD, expired: tell them it changed.",
         "fact_head": "Traveler",
         "fact_schema": "conversation fact {kind}",
         "invalid_category": "Invalid category. Use one of: {allowed}.",
@@ -124,6 +140,7 @@ Retrieved memory is what you already know. Do not contradict a rejection or a fa
         "no_drilldown": "This memory mode does not open the raw passage.",
         "missing_passage": "I could not find that passage ({exc}).",
         "book_success": "booking confirmed at {name}",
+        "booked_status": "booking confirmed",
     },
 }
 
@@ -135,6 +152,9 @@ class BookingChat:
         *,
         history_messages: int = 8,
         lang: str = "es",
+        desk: BookingDesk | None = None,
+        trip_id: str = "",
+        ledger_path: Path | None = None,
     ) -> None:
         if lang not in _COPY:
             raise ValueError(f"idioma de chat desconocido: {lang}")
@@ -144,8 +164,17 @@ class BookingChat:
         self.copy = _COPY[lang]
         self.history_messages = history_messages
         self.adapter = build_memory_adapter(mode, lang=lang)
-        self.desk = BookingDesk()
+        self.desk = desk or BookingDesk()
+        self.gateway = ActionGateway(self.desk, trip_id=trip_id, ledger_path=ledger_path)
+        # El cierre por código lee M_fac y redacta en castellano. En los otros modos sigue
+        # respondiendo el modelo, siempre detrás del gateway.
+        self.closes_by_code = self.adapter.supports_drilldown and lang == "es"
+        self.last_closure: closure.Closure | None = None
+        self._waiting: closure.Closure | None = None  # cierre a la espera de una respuesta
+        self._fare_change: tuple[int, int] | None = None
         self.now = BASE
+        for hotel, confirmation in self.gateway.ledger.bookings.items():
+            self._remember_booking(hotel, confirmation)  # lo que reservó un proceso anterior
         self._turn = 0
         self.transcript: list[tuple[str, str]] = []
         self.last_memory_prompt = ""
@@ -179,10 +208,16 @@ class BookingChat:
         self._turn += 1
         self.now = self.now + timedelta(minutes=1)
         self.turn_tools = []
+        self._fare_change = self.last_closure = None
+        self.gateway.hear(user_text)
         self._remember_utterance(user_text)
+        if closure.asks_fare(user_text) and self._expired_quote() is not None:
+            self._quote_flight()  # la vencida no se discute: se vuelve a pedir
         view = asyncio.run(self.adapter.aretrieve(user_text, as_of=self.now))
         self.last_memory_prompt = view.prompt
         self.last_memory_tokens = view.tokens
+        if request := self._closing_request(user_text):
+            return self._say(user_text, self._close(request), on_delta)
         memory = view.prompt.strip() or self.copy["empty_memory"]
         window = self.transcript[-self.history_messages :] if self.history_messages else []
         recent = "\n".join(f"{who}: {said}" for who, said in window)
@@ -200,8 +235,6 @@ class BookingChat:
                     chunk = getattr(event, "content", None)
                     if isinstance(chunk, str) and chunk:
                         pieces.append(chunk)
-                        if on_delta is not None:
-                            on_delta(chunk)
                 elif kind == "ToolCallStarted" and on_status is not None:
                     tool_event = getattr(event, "tool", None)
                     name = str(
@@ -229,14 +262,75 @@ class BookingChat:
                     content = getattr(event, "content", None)
                     if isinstance(content, str) and content.strip():
                         pieces.append(content)
-                        if on_delta is not None:
-                            on_delta(content)
         except Exception as exc:
             return self.copy["model_error"].format(name=type(exc).__name__, exc=exc)
         text = _clean("".join(pieces), empty=self.copy["empty_reply"])
+        return self._say(user_text, self._checked(text), on_delta)
+
+    def _say(self, user_text: str, text: str, on_delta) -> str:
+        """Entrega la respuesta entera: lo ya mostrado no se puede corregir."""
+        if on_delta is not None:
+            on_delta(text)
         self.transcript.append((self.copy["traveler"], user_text))
         self.transcript.append((self.copy["agent"], text))
         return text
+
+    def _checked(self, text: str) -> str:
+        """Contrasta lo que dice el modelo con lo que el código sabe que pasó."""
+        spanish, policy = self.lang == "es", self.gateway.policy
+        if spanish and self._fare_change:
+            text = closure.honest_fare(text, *self._fare_change)
+        if spanish:
+            text = self.gateway.correct_claims(text)
+        if policy.offered_now and plain(policy.offer) not in plain(text):
+            # Una oferta que no se mostró no se puede aprobar: se muestra o se retira.
+            if spanish:
+                return f"{text} {self.gateway.proposal()}"
+            policy.propose("")
+        return text
+
+    # --- Cierre por código ---
+
+    def _closing_request(self, user_text: str) -> str:
+        """El pedido de cierre que toca atender ahora, o ``""``."""
+        waiting, self._waiting = self._waiting, None
+        if not self.closes_by_code:
+            return ""
+        if closure.wants_to_close(user_text):
+            return user_text
+        return waiting.request if waiting and self._answers(waiting, user_text) else ""
+
+    def _answers(self, waiting: closure.Closure, user_text: str) -> bool:
+        """¿El mensaje trae el dato o la confirmación que frenaba el cierre?"""
+        for problem in waiting.problems:
+            value = problem.choice(user_text)
+            if value and problem.branch == "hotel":
+                self.gateway.suggest(value)
+            elif value:
+                self._remember(user_text, problem.subject, "Choice", closure.SETTLED, value)
+            elif problem.branch == "flights" and says_yes(user_text):
+                self._quote_flight()
+        approved = not waiting.booked and self.gateway.policy.approved(self.desk.inventory)
+        left = closure.find_problems(self.adapter.memory, self.gateway, self.now)
+        return bool(approved) or left != waiting.problems
+
+    def _close(self, request: str) -> str:
+        done = self.last_closure = closure.close_itinerary(
+            self.adapter.memory, self.gateway, self._book_hotel, request=request, as_of=self.now
+        )
+        self._waiting = None if done.booked else done
+        # El código abrió estos pasajes: quedan a la vista igual que los que abre el modelo.
+        read = {"name": "leer_pasaje", "args": {"por": "código"}}
+        self.turn_tools += [{**read, "result": passage} for passage in done.passages]
+        return done.text
+
+    def _expired_quote(self) -> int | None:
+        return closure.expired_quote(getattr(self.adapter, "memory", None), self.now)
+
+    def _remember(self, passage: str, head: str, head_type: str, relation: str, tail: str) -> None:
+        text = f"{head} {relation} {tail}"
+        fact = FactWrite(passage, head, head_type, relation, tail, "Status", text, text, self.now)
+        asyncio.run(self.adapter.awrite(fact))
 
     def _remember_utterance(self, user_text: str) -> None:
         asyncio.run(
@@ -262,12 +356,28 @@ class BookingChat:
             return desk_result
         return template.format(name=name)
 
+    def _request_booking(self, nombre: str) -> str:
+        """Lo que pide el modelo pasa por el gateway antes de llegar al escritorio."""
+        hotel = self.gateway.canonical(nombre)
+        failed = closure.failed_hotels(getattr(self.adapter, "memory", None), self.now)
+        try:
+            self.gateway.authorize(hotel, failed=failed)
+        except ActionBlocked as exc:
+            self.gateway.suggest(hotel)
+            offer = self.gateway.policy.offer
+            key = "conflict_alt" if offer else "conflict_none"
+            if exc.layer is Layer.PERMISSIONS:
+                key = "blocked"
+            return self.copy[key].format(status=409, resource=hotel, alternative=offer or "-")
+        return self._book_hotel(hotel)
+
     def _book_hotel(self, nombre: str) -> str:
+        """Reserva algo ya autorizado y guarda el resultado, bueno o malo, en la memoria."""
         desk = self.desk
         adapter = self.adapter
         copy = self.copy
         try:
-            return self._booking_success(nombre, desk.book_hotel(nombre))
+            confirmation = self._booking_success(nombre, self.gateway.commit(nombre))
         except BookingConflict as exc:
             passage = (
                 str(exc)
@@ -282,7 +392,7 @@ class BookingChat:
                         passage=passage,
                         head=exc.resource,
                         head_type="Hotel",
-                        relation="BOOKING_FAILED",
+                        relation=BOOKING_FAILED,
                         tail=exc.resource,
                         tail_type="Error",
                         schema_text=copy["conflict_schema"].format(resource=exc.resource),
@@ -297,21 +407,28 @@ class BookingChat:
                 return copy["conflict_none"].format(
                     status=exc.status, resource=exc.resource
                 )
-            confirmed = self._booking_success(alternative, desk.book_hotel(alternative))
             return copy["conflict_alt"].format(
                 status=exc.status,
                 resource=exc.resource,
-                confirmed=confirmed,
+                alternative=alternative,
             )
+        self._remember_booking(nombre, confirmation)
+        return confirmation
+
+    def _remember_booking(self, hotel: str, confirmation: str) -> None:
+        self._remember(confirmation, hotel, "Hotel", BOOKED, self.copy["booked_status"])
 
     def _quote_flight(self) -> str:
+        old, leg = self._expired_quote(), self.desk.leg
         price = self.desk.quote_flight(self.now)
+        if old not in (None, price):
+            self._fare_change = (old, price)
         copy = self.copy
         asyncio.run(
             self.adapter.awrite(
                 FactWrite(
-                    passage=copy["quote_passage"].format(price=price),
-                    head="EZE-MAD",
+                    passage=copy["quote_passage"].format(leg=leg, price=price),
+                    head=leg,
                     head_type="Flight",
                     relation="QUOTED_PRICE",
                     tail=f"{price} USD",
@@ -324,9 +441,12 @@ class BookingChat:
                 )
             )
         )
-        return copy["quote_result"].format(
-            price=price, minutes=FARE_TTL_SECONDS // 60
+        result = copy["quote_result"].format(
+            leg=leg, price=price, minutes=FARE_TTL_SECONDS // 60
         )
+        if self._fare_change:
+            result += copy["quote_expired"].format(old=self._fare_change[0])
+        return result
 
     def _record_fact(self, categoria: str, resumen: str) -> str:
         allowed = {"hard_constraint", "rejected_option", "declarative", "tool_failure"}
@@ -363,18 +483,17 @@ class BookingChat:
             return copy["missing_passage"].format(exc=exc)
 
     def _tools(self) -> list:
-        chat = self
+        chat, leg = self, self.desk.leg
 
         if self.lang == "en":
 
             @tool
             def book_hotel(name: str) -> str:
                 """Book a hotel by name. If there is no availability, returns HTTP 409 and that hotel must not be retried."""
-                return chat._book_hotel(name)
+                return chat._request_booking(name)
 
-            @tool
+            @tool(description=f"Return the current {leg} fare. Do not invent another price.")
             def quote_flight() -> str:
-                """Return the current EZE-MAD fare. Do not invent another price."""
                 return chat._quote_flight()
 
             @tool
@@ -395,11 +514,10 @@ class BookingChat:
         @tool
         def reservar_hotel(nombre: str) -> str:
             """Reserva un hotel por nombre. Si no hay cupo, devuelve HTTP 409 y no hay que reintentar ese hotel."""
-            return chat._book_hotel(nombre)
+            return chat._request_booking(nombre)
 
-        @tool
+        @tool(description=f"Devuelve la tarifa vigente de {leg}. No inventes otro precio.")
         def cotizar_vuelo() -> str:
-            """Devuelve la tarifa vigente de EZE-MAD. No inventes otro precio."""
             return chat._quote_flight()
 
         @tool

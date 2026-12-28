@@ -60,6 +60,10 @@ async def write_fact(
         raise RuntimeError(
             f"M_fac rechazó {fact.fact_key}: el esquema no alcanza tau={memory.tau}"
         )
+    if stored is not fact and stored.is_suppressed(fact_write.as_of):
+        # La clave ya existía vencida: una tarifa recotizada al mismo precio la renueva.
+        stored.created_at, stored.source_passage_id = fact.created_at, passage_id
+        stored.is_invalidated = False
     if "prompt_text" not in stored.metadata:
         stored.metadata["prompt_text"] = fact_write.prompt_text
 
