@@ -8,6 +8,7 @@ sola vez.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Optional
 
 from memgraphrag_core.domain.models import (
     LAYER_M_FAC,
@@ -37,6 +38,12 @@ async def write_fact(
     typed: bool,
     honor_ttl: bool,
 ) -> Fact:
+    _validate_ttl(fact_write.ttl_seconds)
+    existing = memory.facts.get(_observation_key(fact_write))
+    if existing is not None and not _opens_new_window(existing, fact_write.as_of):
+        # Replay o llegada tardía: no mueve el Fact ni indexa un pasaje nuevo.
+        return existing
+
     category = coerce_fact_category(fact_write.category) if typed else FactCategory.DECLARATIVE
     ttl = fact_write.ttl_seconds if honor_ttl else None
     passage_id = _passage_id(memory, fact_write)
@@ -87,6 +94,19 @@ async def write_fact(
 def _opens_new_window(stored: Fact, as_of: datetime) -> bool:
     """True cuando esta escritura es posterior a la observación ya guardada."""
     return _utc(as_of) > _utc(stored.created_at)
+
+
+def _observation_key(fact_write: FactWrite) -> str:
+    return (
+        f"{fact_write.head.strip().lower()}"
+        f"--{fact_write.relation.strip().lower()}"
+        f"--{fact_write.tail.strip().lower()}"
+    )
+
+
+def _validate_ttl(ttl_seconds: Optional[int]) -> None:
+    if ttl_seconds is not None and ttl_seconds < 0:
+        raise ValueError("ttl_seconds debe ser >= 0")
 
 
 def _utc(moment: datetime) -> datetime:

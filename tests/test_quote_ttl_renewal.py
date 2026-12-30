@@ -28,7 +28,7 @@ def _at(seconds: int) -> datetime:
 def _quote(
     *,
     as_of: datetime,
-    ttl_seconds: int,
+    ttl_seconds: int | None,
     passage: str,
     prompt_text: str | None = None,
 ) -> FactWrite:
@@ -107,6 +107,8 @@ def test_replaying_expired_quote_does_not_revive_it():
     assert PRICE not in _prompt(adapter, _at(80))
     assert replayed.is_suppressed(_at(95))
     assert PRICE not in _prompt(adapter, _at(95))
+    assert len(adapter.memory.passages) == 1
+    assert replayed.passage_ids == ["pas-quoted_price-001"]
 
 
 def test_equal_as_of_does_not_replace_ttl():
@@ -254,3 +256,99 @@ def test_arrival_stamped_replay_does_not_revive_expired_quote():
     assert PRICE not in _prompt(adapter, _at(80))
     assert replayed.is_suppressed(_at(95))
     assert PRICE not in _prompt(adapter, _at(95))
+
+
+def test_new_quote_expired_at_query_as_of_is_not_retrieved():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+    asyncio.run(
+        adapter.awrite(
+            _quote(
+                as_of=_at(80),
+                ttl_seconds=10,
+                passage="Cotización independiente: 45 EUR, vale 10 s.",
+            )
+        )
+    )
+
+    renewed = _stored(adapter)
+    assert renewed.created_at == _at(80)
+    assert renewed.ttl_seconds == 10
+    assert renewed.is_suppressed(_at(95))
+    assert PRICE not in _prompt(adapter, _at(95))
+
+
+def test_repeated_replay_of_expired_quote_does_not_change_retrieval():
+    adapter = MemGraphRAGV2Adapter()
+    original = _quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR, vale 60 s.")
+    asyncio.run(adapter.awrite(original))
+    first_passages = dict(adapter.memory.passages)
+    first_ids = list(_stored(adapter).passage_ids)
+
+    for _ in range(3):
+        asyncio.run(adapter.awrite(original))
+
+    replayed = _stored(adapter)
+    assert adapter.memory.passages == first_passages
+    assert replayed.passage_ids == first_ids
+    assert replayed.created_at == T0
+    assert replayed.ttl_seconds == 60
+    assert replayed.is_suppressed(_at(80))
+    assert PRICE not in _prompt(adapter, _at(80))
+    assert PRICE not in _prompt(adapter, _at(95))
+    assert PRICE in _prompt(adapter, _at(59))
+
+
+def test_renewal_with_zero_ttl_expires_at_once():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+    asyncio.run(
+        adapter.awrite(_quote(as_of=_at(80), ttl_seconds=0, passage="Cotización con TTL 0."))
+    )
+
+    renewed = _stored(adapter)
+    assert renewed.created_at == _at(80)
+    assert renewed.ttl_seconds == 0
+    assert renewed.is_suppressed(_at(80))
+    assert PRICE not in _prompt(adapter, _at(80))
+
+
+def test_renewal_without_ttl_does_not_expire():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+    asyncio.run(
+        adapter.awrite(
+            _quote(as_of=_at(80), ttl_seconds=None, passage="Observación posterior sin TTL.")
+        )
+    )
+
+    renewed = _stored(adapter)
+    assert renewed.created_at == _at(80)
+    assert renewed.ttl_seconds is None
+    assert not renewed.is_suppressed(_at(95))
+    assert PRICE in _prompt(adapter, _at(95))
+
+
+def test_negative_ttl_is_rejected_before_writing_a_passage():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        asyncio.run(
+            adapter.awrite(
+                _quote(as_of=_at(80), ttl_seconds=-5, passage="Cotización con TTL negativo.")
+            )
+        )
+
+    stored = _stored(adapter)
+    assert stored.created_at == T0
+    assert stored.ttl_seconds == 60
+    assert len(adapter.memory.passages) == 1
