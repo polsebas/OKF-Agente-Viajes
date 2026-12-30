@@ -7,6 +7,9 @@ sola vez.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Optional
+
 from memgraphrag_core.domain.models import (
     LAYER_M_FAC,
     LAYER_M_ONT,
@@ -35,6 +38,12 @@ async def write_fact(
     typed: bool,
     honor_ttl: bool,
 ) -> Fact:
+    _validate_ttl(fact_write.ttl_seconds)
+    existing = memory.facts.get(_observation_key(fact_write))
+    if existing is not None and not _opens_new_window(existing, fact_write.as_of):
+        # Replay o llegada tardía: no mueve el Fact ni indexa un pasaje nuevo.
+        return existing
+
     category = coerce_fact_category(fact_write.category) if typed else FactCategory.DECLARATIVE
     ttl = fact_write.ttl_seconds if honor_ttl else None
     passage_id = _passage_id(memory, fact_write)
@@ -60,12 +69,16 @@ async def write_fact(
         raise RuntimeError(
             f"M_fac rechazó {fact.fact_key}: el esquema no alcanza tau={memory.tau}"
         )
-    if stored is not fact and stored.is_suppressed(fact_write.as_of):
-        # La clave ya existía vencida: una tarifa recotizada al mismo precio la renueva.
-        stored.created_at, stored.source_passage_id = fact.created_at, passage_id
+    if stored is not fact and _opens_new_window(stored, fact_write.as_of):
+        # Misma clave, llegada posterior: la vigencia es la de esta observación.
+        # Un replay con el as_of original no entra acá y no revive un hecho vencido.
+        stored.created_at = fact.created_at
+        stored.ttl_seconds = fact.ttl_seconds
+        stored.source_passage_id = passage_id
         stored.is_invalidated = False
-    if "prompt_text" not in stored.metadata:
-        stored.metadata["prompt_text"] = fact_write.prompt_text
+        stored.metadata = {**stored.metadata, "prompt_text": fact_write.prompt_text}
+    elif "prompt_text" not in stored.metadata:
+        stored.metadata = {**stored.metadata, "prompt_text": fact_write.prompt_text}
 
     await vectors.add_texts([fact_write.passage], [passage_id], namespace=LAYER_M_PAS)
     await vectors.add_texts(
@@ -76,6 +89,30 @@ async def write_fact(
     )
     await _link(graph, stored)
     return stored
+
+
+def _opens_new_window(stored: Fact, as_of: datetime) -> bool:
+    """True cuando esta escritura es posterior a la observación ya guardada."""
+    return _utc(as_of) > _utc(stored.created_at)
+
+
+def _observation_key(fact_write: FactWrite) -> str:
+    return (
+        f"{fact_write.head.strip().lower()}"
+        f"--{fact_write.relation.strip().lower()}"
+        f"--{fact_write.tail.strip().lower()}"
+    )
+
+
+def _validate_ttl(ttl_seconds: Optional[int]) -> None:
+    if ttl_seconds is not None and ttl_seconds < 0:
+        raise ValueError("ttl_seconds debe ser >= 0")
+
+
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
 
 
 def _passage_id(memory: GlobalMemoryState, fact_write: FactWrite) -> str:
