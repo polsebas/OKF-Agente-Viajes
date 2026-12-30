@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from memory.memgraph_adapters import MemGraphRAGV2Adapter
 from memory.protocol import FactWrite
 
@@ -23,7 +25,13 @@ def _at(seconds: int) -> datetime:
     return T0 + timedelta(seconds=seconds)
 
 
-def _quote(*, as_of: datetime, ttl_seconds: int, passage: str) -> FactWrite:
+def _quote(
+    *,
+    as_of: datetime,
+    ttl_seconds: int,
+    passage: str,
+    prompt_text: str | None = None,
+) -> FactWrite:
     return FactWrite(
         passage=passage,
         head=OFFER,
@@ -32,7 +40,7 @@ def _quote(*, as_of: datetime, ttl_seconds: int, passage: str) -> FactWrite:
         tail=PRICE,
         tail_type="Price",
         schema_text="oferta cotizacion precio",
-        prompt_text=f"Oferta QUOTED_PRICE {PRICE}",
+        prompt_text=prompt_text or f"Oferta QUOTED_PRICE {PRICE}",
         as_of=as_of,
         category="declarative",
         ttl_seconds=ttl_seconds,
@@ -91,6 +99,153 @@ def test_replaying_expired_quote_does_not_revive_it():
 
     # Mismo payload y misma vigencia original: es retransmisión, no una cotización nueva.
     asyncio.run(adapter.awrite(original))
+
+    replayed = _stored(adapter)
+    assert replayed.created_at == T0
+    assert replayed.ttl_seconds == 60
+    assert replayed.is_suppressed(_at(80))
+    assert PRICE not in _prompt(adapter, _at(80))
+    assert replayed.is_suppressed(_at(95))
+    assert PRICE not in _prompt(adapter, _at(95))
+
+
+def test_equal_as_of_does_not_replace_ttl():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+    asyncio.run(
+        adapter.awrite(
+            _quote(as_of=T0, ttl_seconds=10, passage="Misma marca de tiempo, otro plazo.")
+        )
+    )
+
+    stored = _stored(adapter)
+    assert stored.created_at == T0
+    assert stored.ttl_seconds == 60
+    assert stored.is_invalidated is False
+
+
+def test_late_older_observation_does_not_rewind_the_window():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(
+            _quote(as_of=_at(80), ttl_seconds=10, passage="Cotización vigente a los 80 s.")
+        )
+    )
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Observación vieja llegada tarde."))
+    )
+
+    stored = _stored(adapter)
+    assert stored.created_at == _at(80)
+    assert stored.ttl_seconds == 10
+    assert stored.is_suppressed(_at(90))
+    assert PRICE not in _prompt(adapter, _at(95))
+
+
+def test_later_quote_clears_invalidation_and_opens_its_window():
+    adapter = MemGraphRAGV2Adapter()
+    original = _quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR, vale 60 s.")
+    asyncio.run(adapter.awrite(original))
+    _stored(adapter).is_invalidated = True
+    assert PRICE not in _prompt(adapter, T0)
+
+    asyncio.run(adapter.awrite(original))
+    replayed = _stored(adapter)
+    assert replayed.is_invalidated is True
+    assert replayed.ttl_seconds == 60
+    assert PRICE not in _prompt(adapter, T0)
+
+    asyncio.run(
+        adapter.awrite(
+            _quote(
+                as_of=_at(80),
+                ttl_seconds=10,
+                passage="Cotización independiente: 45 EUR, vale 10 s.",
+            )
+        )
+    )
+    renewed = _stored(adapter)
+    assert renewed.is_invalidated is False
+    assert renewed.created_at == _at(80)
+    assert renewed.ttl_seconds == 10
+    assert PRICE in _prompt(adapter, _at(80))
+    assert renewed.is_suppressed(_at(95))
+    assert PRICE not in _prompt(adapter, _at(95))
+
+
+def test_renewal_keeps_prior_metadata_keys():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(
+            _quote(
+                as_of=T0,
+                ttl_seconds=60,
+                passage="Primera cotización: 45 EUR.",
+                prompt_text="Oferta inicial 45 EUR",
+            )
+        )
+    )
+    first_meta = _stored(adapter).metadata
+    first_meta["quote_id"] = "q-1"
+
+    asyncio.run(
+        adapter.awrite(
+            _quote(
+                as_of=_at(80),
+                ttl_seconds=10,
+                passage="Cotización independiente: 45 EUR.",
+                prompt_text="Oferta renovada 45 EUR",
+            )
+        )
+    )
+    renewed = _stored(adapter)
+    assert renewed.metadata["quote_id"] == "q-1"
+    assert renewed.metadata["prompt_text"] == "Oferta renovada 45 EUR"
+    assert renewed.metadata is not first_meta
+    assert first_meta["prompt_text"] == "Oferta inicial 45 EUR"
+
+
+def test_mixed_naive_and_aware_timestamps_open_a_new_window():
+    adapter = MemGraphRAGV2Adapter()
+    naive_t0 = datetime(2026, 12, 29, 12, 0)
+    asyncio.run(
+        adapter.awrite(_quote(as_of=naive_t0, ttl_seconds=60, passage="Cotización naive."))
+    )
+    asyncio.run(
+        adapter.awrite(
+            _quote(as_of=_at(80), ttl_seconds=10, passage="Cotización aware posterior.")
+        )
+    )
+
+    renewed = _stored(adapter)
+    assert renewed.ttl_seconds == 10
+    assert not renewed.is_suppressed(_at(89))
+    assert renewed.is_suppressed(_at(95))
+    assert PRICE not in _prompt(adapter, _at(95))
+
+
+@pytest.mark.xfail(
+    reason=(
+        "Sin quote_id / source_event_id, un replay sellado con el as_of de llegada "
+        "se trata como cotización nueva y revive la oferta vencida. Refs #9."
+    ),
+    strict=True,
+)
+def test_arrival_stamped_replay_does_not_revive_expired_quote():
+    adapter = MemGraphRAGV2Adapter()
+    asyncio.run(
+        adapter.awrite(_quote(as_of=T0, ttl_seconds=60, passage="Primera cotización: 45 EUR."))
+    )
+    assert _stored(adapter).is_suppressed(_at(80))
+
+    # Retransmisión del mismo payload, sellada con el reloj de llegada.
+    asyncio.run(
+        adapter.awrite(
+            _quote(as_of=_at(80), ttl_seconds=60, passage="Primera cotización: 45 EUR.")
+        )
+    )
 
     replayed = _stored(adapter)
     assert replayed.created_at == T0

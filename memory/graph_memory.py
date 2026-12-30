@@ -69,9 +69,9 @@ async def write_fact(
         stored.ttl_seconds = fact.ttl_seconds
         stored.source_passage_id = passage_id
         stored.is_invalidated = False
-        stored.metadata["prompt_text"] = fact_write.prompt_text
+        stored.metadata = {**stored.metadata, "prompt_text": fact_write.prompt_text}
     elif "prompt_text" not in stored.metadata:
-        stored.metadata["prompt_text"] = fact_write.prompt_text
+        stored.metadata = {**stored.metadata, "prompt_text": fact_write.prompt_text}
 
     await vectors.add_texts([fact_write.passage], [passage_id], namespace=LAYER_M_PAS)
     await vectors.add_texts(
