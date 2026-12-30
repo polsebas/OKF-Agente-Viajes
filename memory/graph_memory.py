@@ -7,6 +7,8 @@ sola vez.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from memgraphrag_core.domain.models import (
     LAYER_M_FAC,
     LAYER_M_ONT,
@@ -60,11 +62,15 @@ async def write_fact(
         raise RuntimeError(
             f"M_fac rechazó {fact.fact_key}: el esquema no alcanza tau={memory.tau}"
         )
-    if stored is not fact and stored.is_suppressed(fact_write.as_of):
-        # La clave ya existía vencida: una tarifa recotizada al mismo precio la renueva.
-        stored.created_at, stored.source_passage_id = fact.created_at, passage_id
+    if stored is not fact and _opens_new_window(stored, fact_write.as_of):
+        # Misma clave, llegada posterior: la vigencia es la de esta observación.
+        # Un replay con el as_of original no entra acá y no revive un hecho vencido.
+        stored.created_at = fact.created_at
+        stored.ttl_seconds = fact.ttl_seconds
+        stored.source_passage_id = passage_id
         stored.is_invalidated = False
-    if "prompt_text" not in stored.metadata:
+        stored.metadata["prompt_text"] = fact_write.prompt_text
+    elif "prompt_text" not in stored.metadata:
         stored.metadata["prompt_text"] = fact_write.prompt_text
 
     await vectors.add_texts([fact_write.passage], [passage_id], namespace=LAYER_M_PAS)
@@ -76,6 +82,17 @@ async def write_fact(
     )
     await _link(graph, stored)
     return stored
+
+
+def _opens_new_window(stored: Fact, as_of: datetime) -> bool:
+    """True cuando esta escritura es posterior a la observación ya guardada."""
+    return _utc(as_of) > _utc(stored.created_at)
+
+
+def _utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
 
 
 def _passage_id(memory: GlobalMemoryState, fact_write: FactWrite) -> str:
